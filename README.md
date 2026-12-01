@@ -12,7 +12,7 @@ The project is a **vanilla JS/HTML** app (no component framework) built around a
 
 - **Three.js** — 3D scene graph, orthographic camera, and GPU-accelerated particle rendering
 - **GLSL Vertex Shaders** — hardware-accelerated per-particle styling, heat maps, and motion (`js/shaders.js`)
-- **Web Workers** — multi-threaded physics fallback with zero-copy double-buffered `Float32Array` slots (`js/physics.worker.js`)
+- **Web Workers** — multi-threaded physics engine (powers the stateful Murmuration Boids flock and CPU fallback) with zero-copy double-buffered `Float32Array` slots (`js/physics.worker.js`)
 - **Shared Math Kernel** — `js/physics-math.js` is the single source of truth for kinematics, used by both the Web Worker and the CPU fallback so trajectories stay identical
 - **Web Audio API** — procedural audio synthesis for all 6 presets (ocean waves, tornado howl, breeze, blast, torus drone, starling flutter) (`js/audio.js`)
 - **Tailwind CSS v4** — utility-first UI styling with custom `@theme` tokens and `@custom-variant` state utilities, processed at build time via the `@tailwindcss/vite` plugin
@@ -33,7 +33,7 @@ The project is a **vanilla JS/HTML** app (no component framework) built around a
   - **💨 Breeze**: Boundary-layer fluid dynamics with Kelvin-Helmholtz rolling vortices, randomized left/right wind direction, and variable gust intensities.
   - **⚡ Kinetic**: Continuous 3D trochoidal ocean surf wave sweeping across the sculpture.
   - **⭕ Torus**: Magnetic Tokamak Fusion Reactor & Solar Plasma Donut — magnetic pinch compression, 3-strand helical coil confinement ($q = 4.2$), pulsating coronal solar flares with Lorentz loops, 360° turntable yaw rotation, and cold fusion re-crystallization landing.
-  - **🐦 Murmuration**: 3D diffused volumetric starling blobs — dynamic aerodynamic stretching along flight velocity, 2 distinct independent flanking pods that converge and merge mid-flight into one giant super-blob, subsequent re-separation, fluid-like 3D convolution, and per-simulation organic random elements.
+  - **🐦 Murmuration**: Emergent 3D spatial-grid Boids starling flock on the Web Worker (with CPU fallback) — contiguous lift-off cascade, local neighborhood alignment, ribbon cohesion, density separation pressure, timed falcon dive splits with live startle sparks, native velocity trails, live Z-depth & wingbeat shimmer shading, a tightening dusk roost spiral, and precision landing.
 - **🎨 Dynamic Themes & Custom Fonts**:
   - 5 rich color themes (**Ember**, **Arctic**, **Toxic**, **Neon**, **Sakura**) with vertical spatial gradients, hover glows, and visual gradient swatches.
   - Google Fonts integration (**Outfit**, **Fira Code**, **Pacifico**, **Playfair Display**) with automatic preloading and canvas rasterization.

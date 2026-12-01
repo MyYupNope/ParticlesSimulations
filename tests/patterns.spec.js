@@ -150,6 +150,124 @@ test('MURMURATION preset triggers cleanly in flock mode', async ({ page }) => {
     expect(dirs.length).toBeGreaterThan(50);
 });
 
+test('MURMURATION runs Boids on Web Worker with trails, bounded flight, and exact recovery', async ({ page }) => {
+    const consoleErrors = [];
+    const pageErrors = [];
+    page.on('console', msg => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', err => pageErrors.push(String(err)));
+
+    await page.goto('/');
+    await waitForRender(page);
+
+    await page.click('[data-text="MURMURATION"]');
+    await page.waitForFunction(
+        () => window.__artzDebug.snapshot(1).randomized.style === 5,
+        null,
+        { timeout: 15_000 }
+    );
+
+    // Wait into active flight (elapsed >= 2.5s) and verify Worker + uGpuPhysics=0 + bounded airborne flock
+    await page.waitForFunction(() => {
+        const s = window.__artzDebug.snapshot(1);
+        return s.explosionActive && s.elapsed >= 2.5;
+    }, null, { timeout: 15_000 });
+
+    const flight = await page.evaluate(() => {
+        const s = window.__artzDebug.snapshot(384);
+        const r = window.__artzDebug._render();
+        const uGpu = r.particles.material.uniforms.uGpuPhysics.value;
+        const uStyle = r.particles.material.uniforms.uMotionStyle.value;
+        let dispSum = 0, maxX = 0, maxY = 0, maxZ = 0;
+        const n = s.position.length / 3;
+        for (let i = 0; i < n; i++) {
+            const ix = i * 3;
+            const dx = s.position[ix] - s.home[ix];
+            const dy = s.position[ix + 1] - s.home[ix + 1];
+            const dz = s.position[ix + 2] - s.home[ix + 2];
+            dispSum += Math.hypot(dx, dy, dz);
+            maxX = Math.max(maxX, Math.abs(s.position[ix]));
+            maxY = Math.max(maxY, Math.abs(s.position[ix + 1]));
+            maxZ = Math.max(maxZ, Math.abs(s.position[ix + 2]));
+        }
+        return {
+            usingWorker: window.__artzDebug.usingWorker,
+            uGpu,
+            uStyle,
+            meanDisp: n > 0 ? dispSum / n : 0,
+            maxX, maxY, maxZ
+        };
+    });
+
+    expect(flight.usingWorker).toBe(true);
+    expect(flight.uGpu).toBe(0);
+    expect(flight.uStyle).toBe(5);
+    expect(flight.meanDisp).toBeGreaterThan(3.0);
+    expect(flight.maxX).toBeLessThan(65);
+    expect(flight.maxY).toBeLessThan(45);
+    expect(flight.maxZ).toBeLessThan(40);
+
+    // Wait for the 14s cycle to complete and verify exact return home
+    await page.waitForFunction(() => !window.__artzDebug.snapshot(1).explosionActive, null, {
+        timeout: 24_000
+    });
+    await page.waitForTimeout(100);
+
+    const recovered = await page.evaluate(() => window.__artzDebug.snapshot(128));
+    let maxRecoveryError = 0;
+    for (let i = 0; i < recovered.position.length; i++) {
+        maxRecoveryError = Math.max(maxRecoveryError, Math.abs(recovered.position[i] - recovered.home[i]));
+    }
+    expect(maxRecoveryError).toBeLessThan(1e-4);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+});
+
+test('MURMURATION runs cleanly on CPU fallback (?noworker=1) and recovers @slow', async ({ page }) => {
+    const consoleErrors = [];
+    const pageErrors = [];
+    page.on('console', msg => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', err => pageErrors.push(String(err)));
+
+    await page.goto('/?noworker=1');
+    await waitForRender(page);
+    expect(await page.evaluate(() => window.__artzDebug.usingWorker)).toBe(false);
+
+    await page.click('[data-text="MURMURATION"]');
+    await page.waitForFunction(() => {
+        const s = window.__artzDebug.snapshot(1);
+        return s.explosionActive && s.elapsed >= 2.5;
+    }, null, { timeout: 15_000 });
+
+    const meanDisp = await page.evaluate(() => {
+        const s = window.__artzDebug.snapshot(192);
+        let d = 0, n = s.position.length / 3;
+        for (let i = 0; i < n; i++) {
+            const ix = i * 3;
+            d += Math.hypot(s.position[ix] - s.home[ix], s.position[ix + 1] - s.home[ix + 1], s.position[ix + 2] - s.home[ix + 2]);
+        }
+        return n > 0 ? d / n : 0;
+    });
+    expect(meanDisp).toBeGreaterThan(2.0);
+
+    await page.waitForFunction(() => !window.__artzDebug.snapshot(1).explosionActive, null, {
+        timeout: 26_000
+    });
+    await page.waitForTimeout(100);
+
+    const recovered = await page.evaluate(() => window.__artzDebug.snapshot(128));
+    let maxRecoveryError = 0;
+    for (let i = 0; i < recovered.position.length; i++) {
+        maxRecoveryError = Math.max(maxRecoveryError, Math.abs(recovered.position[i] - recovered.home[i]));
+    }
+    expect(maxRecoveryError).toBeLessThan(1e-4);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+});
+
 test('TORUS runs its full cycle without console errors and recovers', async ({ page }) => {
     const consoleErrors = [];
     const pageErrors = [];

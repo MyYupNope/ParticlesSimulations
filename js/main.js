@@ -14,7 +14,9 @@ import {
     evaluateKineticParticle,
     evaluateExplosionParticle,
     evaluateTorusParticle,
-    evaluateMurmurationParticle,
+    createMurmurationState,
+    resetMurmurationState,
+    stepMurmurationFlock,
     RIPPLE_COUNT,
     createRippleState,
     emitRipple,
@@ -192,7 +194,8 @@ const CONFIG = {
     // Pattern styles: 0 = uniform sphere (Explode), 1 = screen-space funnel
     // (Tornado), 2 = coherent wind gust (Breeze), 3 = crisp starburst rays (Kinetic),
     // 4 = black hole trefoil torus knot (Torus), 5 = starling flock (Murmuration).
-    // Styles 4 and 5 run on the JS kinematics path (worker/CPU), never the GPU shader path.
+    // Styles 0-4 run on the GPU shader path (with JS parity fallback); Style 5 runs
+    // as a stateful spatial-grid Boids simulation on the Web Worker / CPU fallback.
     presets: {
         KINETIC: {
             description: 'A 3D surf wave rolls through your message — luminous crest, deep blue troughs.',
@@ -268,12 +271,12 @@ const CONFIG = {
             soundType: 'sine'
         },
         MURMURATION: {
-            description: 'Your message takes flight in braided aurora currents — 3 interwoven silk ribbons spiral in 3D, ripple in wave curtains, and converge home.',
-            expansionDuration: 2.5,
-            contractionDuration: 2.5,
+            description: 'Your message lifts off as a living starling murmuration — sweeping turn-waves, falcon dive splits, a dusk roost spiral, and precision landing.',
+            expansionDuration: 2.0,
+            contractionDuration: 2.0,
             explosionMaxDistMultiplier: 30.0,
-            motionStyle: 5, // 4-phase ~14s braided aurora: Unspooling (0-2.5) -> 3-Strand Braid (2.5-7.5) -> Wavefront (7.5-11.5) -> Convergence (11.5-14)
-            trailStrength: 0.70,
+            motionStyle: 5, // 4-phase ~14s Boids murmuration: Take-off Cascade (0-2.0) -> Collective Flight & Falcon Dives (2.0-9.5) -> Roosting Settle (9.5-12.0) -> Precision Perch (12.0-14.0)
+            trailStrength: 0.72,
             emberBudget: 60,
             soundPitch: 70,
             soundDuration: 14.0,
@@ -381,37 +384,6 @@ uniform float uFunnelCrownExp;
 uniform float uBreezeBlowDir;
 uniform float uBreezeIntensity;
 uniform float uBreezeSwirl;
-// Murmuration randomized flight plan (per-blast, written by triggerExplosion)
-uniform float uMSweepX;
-uniform float uMSweepY;
-uniform float uMSweepZ;
-uniform float uMFreqX;
-uniform float uMFreqY;
-uniform float uMFreqZ;
-uniform float uMPhX;
-uniform float uMPhY;
-uniform float uMPhZ;
-uniform float uMLaunchDir;
-uniform float uMTurnT;
-uniform float uMTurnDir;
-uniform float uMSplitT;
-uniform float uMSplitAng;
-uniform float uMDodge1T;
-uniform float uMDodge2T;
-uniform float uMDodge3T;
-uniform float uMDodgeRad;
-uniform float uMDodgeStr;
-uniform float uMBoilAmp;
-uniform float uMBoilFreq;
-uniform float uMChurnMult;
-uniform float uMFlutterMult;
-uniform float uMJinkAmp;
-uniform float uMJinkFreq;
-uniform float uMJinkPh;
-uniform float uMBreathAmp;
-uniform float uMScoutAmp;
-uniform float uMMergeTime;
-uniform float uMPodAngle;
 // Torus knot auto-calibration (world units, from the camera frustum)
 uniform float uKnotScale;
 // Hover ripples: vec4 slots (x, y, age, amp) in local space, amp <= 0 = inactive.
@@ -780,121 +752,6 @@ vec3 evalTorusGPU(float i, vec3 home, float cd, float elapsed) {
     return p;
 }
 
-// Style 5: 3D Diffused Volumetric Murmuration Blobs — 2-pod independent flight,
-// mid-flight merge into 1 giant super-blob, and subsequent re-separation. Mirrors evaluateMurmurationParticle in physics-math.js.
-vec3 evalMurmurationGPU(float i, vec3 home, float cd, float elapsed,
-        float swX, float swY, float swZ,
-        float fX, float fY, float fZ,
-        float phX, float phY, float phZ, float launchDir,
-        float turnT, float turnDir, float splitT, float splitAng,
-        float d1T, float d2T, float d3T, float dodgeRad, float dodgeStr,
-        float boilAmp, float boilFreq, float churnMult, float flutterMult,
-        float jinkAmp, float jinkFreq, float jinkPh, float breathAmp,
-        float scoutAmp, float mergeTime, float podAngle) {
-    float t1 = 2.0;
-    float t2 = 7.0;
-    float t3 = 3.0;
-    float t4 = 2.0;
-
-    float p1h = mod(i * 37.119, 100.0) / 100.0;
-    float p2h = mod(i * 61.19, 100.0) / 100.0;
-    float p3h = mod(i * 83.11, 100.0) / 100.0;
-    float p4h = mod(i * 53.17, 100.0) / 100.0;
-
-    float sweepCoord = (launchDir > 0.0) ? (home.x + 45.0) : (45.0 - home.x);
-    float delay = sweepCoord * 0.010 + p2h * 0.35;
-    float lt = elapsed - delay;
-    if (lt <= 0.0) return home;
-
-    float lb = min(1.0, lt / 1.0);
-    lb = lb * lb * (3.0 - 2.0 * lb);
-    float hop = sin(min(1.0, lt / 1.0) * 3.14159265) * 1.8;
-
-    float te = elapsed * cd;
-
-    // Swarm Base Path Center C(t)
-    vec3 C = vec3(
-        swX * sin(fX * te + phX),
-        swY * sin(fY * te + phY) + 2.5 * cos(0.35 * te),
-        swZ * cos(fZ * te + phZ)
-    );
-
-    // Analytic Velocity / Tangent Vector along Path
-    vec3 V = vec3(
-        swX * fX * cos(fX * te + phX),
-        swY * fY * cos(fY * te + phY) - 0.88 * sin(0.35 * te),
-        -swZ * fZ * sin(fZ * te + phZ)
-    );
-    float speed = max(0.001, length(V));
-    vec3 t_dir = V / speed;
-
-    // Smooth Orthogonal Normal & Binormal
-    float roll = (0.50 * te + phX * 0.5) * turnDir;
-    float pitch = 0.30 * te + phY * 0.5;
-    vec3 n_raw = vec3(cos(roll) * (1.0 - t_dir.y * t_dir.y * 0.5), sin(pitch) * 0.7, -sin(roll));
-    vec3 un_norm = normalize(n_raw);
-    vec3 binorm = cross(t_dir, un_norm);
-
-    // 2 Distinct Murmuration Pods
-    float podSide = (floor(mod(i, 2.0)) == 0.0) ? 1.0 : -1.0;
-
-    // Smooth Mid-Flight Merge & Re-separation Bell Curve
-    float mergeCenter = (mergeTime > 0.0) ? mergeTime : 6.8;
-    float uM = (elapsed - mergeCenter) / 1.6;
-    float mergeEnvelope = exp(-uM * uM);
-
-    // Flocking pod separation: contracts smoothly to 0 during merge, expands during independent flight
-    float independentSep = (7.5 + 3.0 * breathAmp) * (1.0 - mergeEnvelope);
-    float flankAngle = 0.85 * te * turnDir + podAngle;
-
-    vec3 podOffset = (un_norm * cos(flankAngle) + binorm * sin(flankAngle)) * (podSide * independentSep);
-
-    // Dynamic 3D Stretching & Concentration
-    float speedFactor = min(1.0, speed / 14.0);
-    float stretchLongitudinal = (0.9 + 2.0 * speedFactor * breathAmp) * (1.0 - 0.30 * mergeEnvelope);
-    float blobRadiusScale = (1.0 + 0.50 * mergeEnvelope);
-    float stretchLateral = blobRadiusScale / sqrt(max(0.4, stretchLongitudinal));
-
-    // True 3D Solid Volumetric Dispersion
-    float baseRadius = pow(max(0.0001, p1h), 0.3333333) * (4.8 + 2.4 * p4h) * stretchLateral;
-    float theta0 = p2h * 6.283185;
-    float cosPhi0 = (p3h - 0.5) * 2.0;
-    float sinPhi0 = sqrt(max(0.0, 1.0 - cosPhi0 * cosPhi0));
-
-    // Fluid-like 3D Convolution: Bounded phase integration
-    float swirlAngle = (2.2 + 1.2 * p1h) * turnDir * te + p2h * 6.28318 + 0.12 * home.x;
-    float thetaConvolute = theta0 + swirlAngle;
-
-    float morphX = 1.0 + 0.25 * sin(1.8 * te + p3h * 3.14159);
-    float morphY = 1.0 + 0.25 * cos(2.2 * te + p1h * 3.14159);
-
-    float localTan = (baseRadius * sinPhi0 * cos(thetaConvolute)) * stretchLongitudinal;
-    float localNorm = (baseRadius * sinPhi0 * sin(thetaConvolute) * morphX);
-    float localBinorm = (baseRadius * cosPhi0 * morphY);
-
-    // Shearing & Internal Eddy Waves
-    float shearWave = sin(0.18 * (home.x + C.x) - 2.2 * te + podSide * 1.5) * (1.6 * jinkAmp);
-    vec3 churn = vec3(
-        sin(2.4 * te + p1h * 6.28318 + home.x * 0.08) * (1.2 * jinkAmp),
-        cos(2.8 * te + p2h * 6.28318 + home.y * 0.08) * (0.9 * jinkAmp),
-        sin(2.1 * te + p3h * 6.28318 + home.z * 0.08) * (1.2 * jinkAmp)
-    );
-
-    vec3 P = C + podOffset + t_dir * localTan + un_norm * localNorm + binorm * (localBinorm + shearWave) + churn + vec3(0.0, hop, 0.0);
-
-    // Precision Landing Blend (Phase 4: 12.0 -> 14.0s)
-    if (elapsed >= (t1 + t2 + t3)) {
-        float tau4 = elapsed - (t1 + t2 + t3);
-        float st = p2h * 0.35;
-        float q = clamp((tau4 - st) / (t4 - st), 0.0, 1.0);
-        float e4 = q * q * q * (q * (q * 6.0 - 15.0) + 10.0);
-        P = mix(P, home, e4);
-    }
-
-    if (lb < 1.0) P = mix(home, P, lb);
-    return P;
-}
-
 void main() {
     vec3 livePos = position;
     if (uGpuPhysics > 0.5) {
@@ -908,15 +765,6 @@ void main() {
                 livePos = evalKineticGPU(homePosition, aCustomDir, uExplosionElapsed);
             } else if (uMotionStyle == 4) {
                 livePos = evalTorusGPU(aIndex, homePosition, aCustomDir, uExplosionElapsed);
-            } else if (uMotionStyle == 5) {
-                livePos = evalMurmurationGPU(aIndex, homePosition, aCustomDir, uExplosionElapsed,
-                    uMSweepX, uMSweepY, uMSweepZ, uMFreqX, uMFreqY, uMFreqZ,
-                    uMPhX, uMPhY, uMPhZ, uMLaunchDir,
-                    uMTurnT, uMTurnDir, uMSplitT, uMSplitAng,
-                    uMDodge1T, uMDodge2T, uMDodge3T, uMDodgeRad, uMDodgeStr,
-                    uMBoilAmp, uMBoilFreq, uMChurnMult, uMFlutterMult,
-                    uMJinkAmp, uMJinkFreq, uMJinkPh, uMBreathAmp, uMScoutAmp,
-                    uMMergeTime, uMPodAngle);
             } else {
                 livePos = evalExplosionGPU(homePosition, aRandomDir, aRandomSpeed, uMaxDist, uExpDuration, uDriftDuration, uContractionDuration, uExplosionElapsed);
             }
@@ -975,10 +823,18 @@ void main() {
         : mix(uHeatWarm, uHeatHot, (heat - 0.5) * 2.0);
 
     // Blend the particle's intrinsic themeColor with the kinetic heat and motion
-    // so the themed colors remain vivid and animate across the entire trajectory
-    vec3 themedMotionColor = mix(themeColor, movementColor, 0.45 * heat);
+    // so the themed colors remain vivid and animate across the entire trajectory.
+    // Murmuration moderates heat saturation so overlapping 3D folds stay legible.
+    float heatMix = (uMotionStyle == 5) ? 0.26 : 0.45;
+    vec3 themedMotionColor = mix(themeColor, movementColor, heatMix * heat);
     vec3 motionColor = mix(themedMotionColor, sourceColor.rgb, uEmojiMode * uEmojiMotionMix);
     vColor = mix(baseColor, motionColor, uExplosionActive);
+
+    // Subtle per-bird wingbeat shimmer during murmuration flight
+    float wingShimmer = (uMotionStyle == 5 && uExplosionActive > 0.01 && uExplosionElapsed >= 0.0)
+        ? (0.86 + 0.22 * sin(uExplosionElapsed * 16.0 + aIndex * 1.73))
+        : 1.0;
+    vColor *= wingShimmer;
 
     // Audio-reactive brightness: mid/high energy brighten the particles, the envelope
     // gives a broad pulse while the blast is sounding.
@@ -987,8 +843,10 @@ void main() {
 
     // Depth cue: nearer particles (positive z depth) read slightly larger and
     // brighter, so the face-on sculpture still reads volumetric under the
-    // orthographic projection.
-    float depthCue = 1.0 + uDepthCue * homePosition.z;
+    // orthographic projection. Murmuration tracks live Z so 3D folds contrast cleanly.
+    float depthCue = (uMotionStyle == 5 && uExplosionActive > 0.01)
+        ? clamp(1.0 + 0.025 * livePos.z, 0.45, 1.45)
+        : (1.0 + uDepthCue * homePosition.z);
     vColor *= depthCue;
 
     vCoverage = sourceColor.a;
@@ -1361,42 +1219,12 @@ const uniforms = {
     uBreezeBlowDir: { value: 1.0 },
     uBreezeIntensity: { value: 1.0 },
     uBreezeSwirl: { value: 0.0 },
-    // Murmuration randomized flight plan (defaults mirror the JS evaluator's)
-    uMSweepX: { value: 24.0 },
-    uMSweepY: { value: 4.0 },
-    uMSweepZ: { value: 12.0 },
-    uMFreqX: { value: 3.456 },
-    uMFreqY: { value: 5.341 },
-    uMFreqZ: { value: 2.827 },
-    uMPhX: { value: 0.4 },
-    uMPhY: { value: 0.0 },
-    uMPhZ: { value: 1.2 },
-    uMLaunchDir: { value: 1.0 },
-    uMTurnT: { value: 99.0 },
-    uMTurnDir: { value: 1.0 },
-    uMSplitT: { value: 99.0 },
-    uMSplitAng: { value: 0.0 },
-    uMDodge1T: { value: 3.9 },
-    uMDodge2T: { value: 7.1 },
-    uMDodge3T: { value: 99.0 },
-    uMDodgeRad: { value: 8.0 },
-    uMDodgeStr: { value: 1.0 },
-    uMBoilAmp: { value: 0.0 },
-    uMBoilFreq: { value: 14.0 },
-    uMChurnMult: { value: 1.0 },
-    uMFlutterMult: { value: 1.0 },
-    uMJinkAmp: { value: 0.0 },
-    uMJinkFreq: { value: 5.5 },
-    uMJinkPh: { value: 0.0 },
-    uMBreathAmp: { value: 1.0 },
-    uMScoutAmp: { value: 0.0 },
-    uMMergeTime: { value: 6.8 },
-    uMPodAngle: { value: 0.0 },
     uKnotScale: { value: 11.0 },
     uRipples: { value: Array.from({ length: RIPPLE_COUNT }, () => new Vector4(0, 0, 0, 0)) },
     uTapRing: { value: new Vector4(0, 0, 0, 0) }
 };
 
+const cpuFlock = createMurmurationState();
 let breezeSeqCounter = 0;
 let murmurationSeqCounter = 0;
 let statusFpsEl = null;
@@ -2378,7 +2206,8 @@ function buildTrailsAndEmbers() {
 function updateTrails() {
     if (!render.particles || !render.trailData) return;
     if (isMotionReduced && render.trailPoints) { render.trailPoints.visible = false; return; }
-    if (state.gpuPhysics && physics.explosionStartTime >= 0) {
+    const activeStyle = physics.activeStyle >= 0 ? physics.activeStyle : state.motionStyle;
+    if (state.gpuPhysics && activeStyle !== 5 && physics.explosionStartTime >= 0) {
         if (render.trailPoints) render.trailPoints.visible = false;
         return;
     }
@@ -2463,33 +2292,9 @@ function spawnEmbers() {
     }
 }
 
-// Murmuration predator ride-along position (attack #0 weave) — mirrors the
-// evaluator's formula so the burst lands exactly where the falcon is drawn.
-function murmurPredatorStrikePos(plan, elapsed) {
-    const g = plan || {};
-    const swX = (g.mSweepX != null) ? g.mSweepX : 24.0;
-    const swY = (g.mSweepY != null) ? g.mSweepY : 4.0;
-    const swZ = (g.mSweepZ != null) ? g.mSweepZ : 12.0;
-    const fX = (g.mFreqX != null) ? g.mFreqX : 3.456;
-    const fY = (g.mFreqY != null) ? g.mFreqY : 5.341;
-    const fZ = (g.mFreqZ != null) ? g.mFreqZ : 2.827;
-    const phX = (g.mPhX != null) ? g.mPhX : 0.4;
-    const phY = (g.mPhY != null) ? g.mPhY : 0.0;
-    const phZ = (g.mPhZ != null) ? g.mPhZ : 1.2;
-    const qt = Math.min(8.9, elapsed * 0.92 + 1.1);
-    const qU = Math.max(0.0, (qt - 2.0) / 7.0);
-    return {
-        x: swX * Math.sin(qU * fX + phX) + 5.0 * Math.sin(1.7 * elapsed + 1.0),
-        y: swY * Math.sin(qU * fY + phY) + 3.0 * Math.sin(qU * Math.PI) + 2.0 * Math.sin(1.3 * elapsed),
-        z: swZ * Math.sin(qU * fZ + phZ) + 4.0 * Math.sin(1.6 * elapsed + 2.0)
-    };
-}
-
-// Murmuration startle sparks: the flock's panicked reflex burst when the
-// predator first strikes. Embers originate at the predator's position and
-// blast outward independently of the live particle buffer, so the burst is
-// identical on the GPU-shader, worker, and CPU physics paths.
-function spawnStartleSparks(elapsed) {
+// Murmuration startle sparks: the flock's panicked reflex burst at the live
+// predator strike coordinates reported by the Boids simulator (worker or CPU).
+function spawnStartleSparks(strikePos) {
     if (!render.emberData || !render.emberPoints) return;
     if (isMotionReduced) return;
 
@@ -2497,7 +2302,7 @@ function spawnStartleSparks(elapsed) {
     const preset = (state.activePreset && CONFIG.presets[state.activePreset]) || null;
     const budget = preset ? (preset.emberBudget || 60) : 60;
     const E = Math.min(render.emberCount, budget);
-    const q = murmurPredatorStrikePos(state.pattern, elapsed);
+    const q = strikePos || { x: 0, y: 2.0, z: 0 };
 
     for (let i = 0; i < E; i++) {
         const i3 = i * 3;
@@ -2764,6 +2569,10 @@ function randomizeExplosionVectors() {
     };
     physics.activeStyle = style;
 
+    if (style === 5 && home) {
+        resetMurmurationState(cpuFlock, home, physics.explosionOrigin, count, state.pattern, physics.motionToken);
+    }
+
     // Upload randomized directions and speeds to GPU attribute buffers
     if (render.particles && render.particles.geometry) {
         const attrDir = render.particles.geometry.attributes.aRandomDir;
@@ -2841,46 +2650,26 @@ function triggerExplosion(force = false) {
     state.afterglowStartTime = null;
     fallbackMaxTravelSq = 0;
 
-    // Procedural randomized murmuration 3D blob flight plan (style 5):
-    // cycles through 5 distinct choreography modes with per-blast organic parameter jitter,
-    // randomized mid-flight merge windows, independent flanking angles, launch directions,
-    // and twist rotations.
+    // Procedural randomized Boids murmuration flight plan (style 5):
+    // varies lift-off sweep direction, roost swirl orientation, falcon dive
+    // schedule/angles, and cruise speed per blast.
     if (state.motionStyle === 5) {
         murmurationSeqCounter++;
-        const choreographyModes = [
-            // Mode 0: Celestial Double-Flock Weave (Wide horizontal swoop, mid-flight fusion)
-            { sweepX: 28.0, sweepY: 6.5, sweepZ: 15.0, freqX: 0.52, freqY: 0.95, freqZ: 0.48, breathAmp: 1.2, jinkAmp: 1.1, launchDir: 1.0, turnDir: 1.0, mergeTime: 6.8 },
-            // Mode 1: Horizontal Aurora Wave (Massive horizontal span, undulating wave ripples)
-            { sweepX: 32.0, sweepY: 4.8, sweepZ: 11.0, freqX: 0.42, freqY: 0.82, freqZ: 0.38, breathAmp: 1.0, jinkAmp: 1.3, launchDir: -1.0, turnDir: -1.0, mergeTime: 6.4 },
-            // Mode 2: Deep Spatial Corkscrew Swarm (Massive 3D depth reach, diving into camera)
-            { sweepX: 22.0, sweepY: 7.5, sweepZ: 20.0, freqX: 0.58, freqY: 1.05, freqZ: 0.52, breathAmp: 1.35, jinkAmp: 1.3, launchDir: 1.0, turnDir: -1.0, mergeTime: 7.0 },
-            // Mode 3: Counter-Rotating Spiral Duel (Interlocking dynamic figure-8 oscillation)
-            { sweepX: 26.0, sweepY: 6.8, sweepZ: 14.0, freqX: 0.48, freqY: 0.90, freqZ: 0.44, breathAmp: 1.15, jinkAmp: 1.2, launchDir: -1.0, turnDir: 1.0, mergeTime: 6.6 },
-            // Mode 4: Ascending S-Curve Serpent (High vertical undulating sweep, flowing rhythm)
-            { sweepX: 23.0, sweepY: 8.5, sweepZ: 13.0, freqX: 0.40, freqY: 0.75, freqZ: 0.40, breathAmp: 1.30, jinkAmp: 1.1, launchDir: 1.0, turnDir: 1.0, mergeTime: 7.2 }
-        ];
-        const mode = choreographyModes[murmurationSeqCounter % choreographyModes.length];
-        const jitter = () => (Math.random() - 0.5) * 0.20;
-
+        const launchDir = (murmurationSeqCounter % 2 === 1) ? 1.0 : -1.0;
+        const swirlDir = (Math.random() < 0.5) ? 1.0 : -1.0;
+        const strike1T = 3.5 + Math.random() * 0.8;
+        const strike2T = 6.9 + Math.random() * 0.9;
         state.pattern = {
             ...state.pattern,
-            mSweepX: mode.sweepX * (1.0 + jitter()),
-            mSweepY: mode.sweepY * (1.0 + jitter()),
-            mSweepZ: mode.sweepZ * (1.0 + jitter()),
-            mFreqX: mode.freqX * (1.0 + jitter()),
-            mFreqY: mode.freqY * (1.0 + jitter()),
-            mFreqZ: mode.freqZ * (1.0 + jitter()),
-            mPhX: Math.random() * 6.283,
-            mPhY: Math.random() * 6.283,
-            mPhZ: Math.random() * 6.283,
-            mLaunchDir: (murmurationSeqCounter % 2 === 1) ? mode.launchDir : -mode.launchDir,
-            mTurnDir: (Math.random() < 0.5) ? mode.turnDir : -mode.turnDir,
-            mBreathAmp: mode.breathAmp * (1.0 + jitter()),
-            mJinkAmp: mode.jinkAmp * (1.0 + jitter()),
-            mMergeTime: mode.mergeTime + (Math.random() - 0.5) * 1.0,
-            mPodAngle: Math.random() * 6.283,
-            mBoilAmp: 0.30 + Math.random() * 0.20,
-            mModeIndex: murmurationSeqCounter % choreographyModes.length
+            flockLaunchDir: launchDir,
+            flockSwirlDir: swirlDir,
+            flockStrike1T: strike1T,
+            flockStrike2T: strike2T,
+            flockDive1Angle: (Math.random() - 0.5) * 2.2,
+            flockDive2Angle: (Math.random() - 0.5) * 2.2,
+            flockCruiseSpeed: 17.5 + Math.random() * 3.0,
+            mLaunchDir: launchDir,
+            mModeIndex: murmurationSeqCounter % 5
         };
     }
 
@@ -2893,7 +2682,7 @@ function triggerExplosion(force = false) {
 
     const estimatedRecovery = state.activeContractionDuration;
 
-    if (state.gpuPhysics) {
+    if (state.gpuPhysics && state.motionStyle !== 5) {
         randomizeExplosionVectors();
     } else if (physicsWorker) {
         // Re-randomize particle trajectory vectors/speeds inside the worker, so the
@@ -4309,17 +4098,10 @@ function animate() {
                 }
             }
             // Spawn embers once, at peak, from the expanded particle field.
-            // Style 5 skips this (its sparks fire at the predator strike instead).
+            // Style 5 fires startle sparks when the Boids predator strike occurs.
             if (elapsed >= activeExpDuration && !state.embersSpawned) {
                 state.embersSpawned = true;
                 if (activeStyle !== 5) spawnEmbers();
-            }
-            // Murmuration startle sparks: panicked burst at the moment the
-            // first predator hits, wherever physics ran — GPU, worker, or CPU.
-            const murmurStrikeT = (state.pattern && state.pattern.mDodge1T != null) ? state.pattern.mDodge1T : 3.9;
-            if (activeStyle === 5 && !state.dodgeEmbersFired && elapsed >= murmurStrikeT) {
-                state.dodgeEmbersFired = true;
-                spawnStartleSparks(elapsed);
             }
             const contrDur = state.activeContractionDuration || state.contractionDuration;
             if (elapsed < activeExpDuration) {
@@ -4363,12 +4145,17 @@ function animate() {
         }
     }
 
-    // GPU-Native Kinematics vs CPU Fallback (styles 0-5 all run in the shader)
-    if (state.gpuPhysics && isExploding) {
+    // Keep style/elapsed uniforms live even on Worker/CPU paths so shaders can
+    // apply style-specific depth/shimmer cues (e.g. Style 5 wingbeat contrast).
+    uniforms.uMotionStyle.value = (activeStyle >= 0) ? activeStyle : 0;
+    uniforms.uExplosionElapsed.value = (physics.explosionStartTime >= 0) ? elapsed : -1.0;
+
+    // GPU-Native Kinematics vs Worker/CPU Path (Styles 0-4 run on GPU shader;
+    // Style 5 runs as a stateful spatial-grid Boids simulation on Worker/CPU).
+    const useGpuForBlast = state.gpuPhysics && activeStyle !== 5 && isExploding;
+    if (useGpuForBlast) {
         if (render.trailPoints) render.trailPoints.visible = false;
         uniforms.uGpuPhysics.value = 1.0;
-        uniforms.uMotionStyle.value = (activeStyle >= 0) ? activeStyle : 0;
-        uniforms.uExplosionElapsed.value = (physics.explosionStartTime >= 0) ? elapsed : -1.0;
         uniforms.uExpDuration.value = activeExpDuration;
         uniforms.uDriftDuration.value = (activeStyle === 0 || activeStyle === -1) ? 3.0 : 0.0;
         uniforms.uContractionDuration.value = activeContrDuration;
@@ -4384,37 +4171,6 @@ function animate() {
         uniforms.uBreezeBlowDir.value = (activeBreezeConfig && activeBreezeConfig.blowDir) || 1.0;
         uniforms.uBreezeIntensity.value = (activeBreezeConfig && activeBreezeConfig.intensity) || 1.0;
         uniforms.uBreezeSwirl.value = (activeBreezeConfig && activeBreezeConfig.swirl != null) ? activeBreezeConfig.swirl : 0.0;
-        // Murmuration randomized flight plan (defaults mirror the JS evaluator's)
-        uniforms.uMSweepX.value = (state.pattern && state.pattern.mSweepX != null) ? state.pattern.mSweepX : 24.0;
-        uniforms.uMSweepY.value = (state.pattern && state.pattern.mSweepY != null) ? state.pattern.mSweepY : 4.0;
-        uniforms.uMSweepZ.value = (state.pattern && state.pattern.mSweepZ != null) ? state.pattern.mSweepZ : 12.0;
-        uniforms.uMFreqX.value = (state.pattern && state.pattern.mFreqX != null) ? state.pattern.mFreqX : 3.456;
-        uniforms.uMFreqY.value = (state.pattern && state.pattern.mFreqY != null) ? state.pattern.mFreqY : 5.341;
-        uniforms.uMFreqZ.value = (state.pattern && state.pattern.mFreqZ != null) ? state.pattern.mFreqZ : 2.827;
-        uniforms.uMPhX.value = (state.pattern && state.pattern.mPhX != null) ? state.pattern.mPhX : 0.4;
-        uniforms.uMPhY.value = (state.pattern && state.pattern.mPhY != null) ? state.pattern.mPhY : 0.0;
-        uniforms.uMPhZ.value = (state.pattern && state.pattern.mPhZ != null) ? state.pattern.mPhZ : 1.2;
-        uniforms.uMLaunchDir.value = (state.pattern && state.pattern.mLaunchDir != null) ? state.pattern.mLaunchDir : 1.0;
-        uniforms.uMTurnT.value = (state.pattern && state.pattern.mTurnT != null) ? state.pattern.mTurnT : 99.0;
-        uniforms.uMTurnDir.value = (state.pattern && state.pattern.mTurnDir != null) ? state.pattern.mTurnDir : 1.0;
-        uniforms.uMSplitT.value = (state.pattern && state.pattern.mSplitT != null) ? state.pattern.mSplitT : 99.0;
-        uniforms.uMSplitAng.value = (state.pattern && state.pattern.mSplitAng != null) ? state.pattern.mSplitAng : 0.0;
-        uniforms.uMDodge1T.value = (state.pattern && state.pattern.mDodge1T != null) ? state.pattern.mDodge1T : 3.9;
-        uniforms.uMDodge2T.value = (state.pattern && state.pattern.mDodge2T != null) ? state.pattern.mDodge2T : 7.1;
-        uniforms.uMDodge3T.value = (state.pattern && state.pattern.mDodge3T != null) ? state.pattern.mDodge3T : 99.0;
-        uniforms.uMDodgeRad.value = (state.pattern && state.pattern.mDodgeRad != null) ? state.pattern.mDodgeRad : 8.0;
-        uniforms.uMDodgeStr.value = (state.pattern && state.pattern.mDodgeStr != null) ? state.pattern.mDodgeStr : 1.0;
-        uniforms.uMBoilAmp.value = (state.pattern && state.pattern.mBoilAmp != null) ? state.pattern.mBoilAmp : 0.0;
-        uniforms.uMBoilFreq.value = (state.pattern && state.pattern.mBoilFreq != null) ? state.pattern.mBoilFreq : 14.0;
-        uniforms.uMChurnMult.value = (state.pattern && state.pattern.mChurnMult != null) ? state.pattern.mChurnMult : 1.0;
-        uniforms.uMFlutterMult.value = (state.pattern && state.pattern.mFlutterMult != null) ? state.pattern.mFlutterMult : 1.0;
-        uniforms.uMJinkAmp.value = (state.pattern && state.pattern.mJinkAmp != null) ? state.pattern.mJinkAmp : 0.0;
-        uniforms.uMJinkFreq.value = (state.pattern && state.pattern.mJinkFreq != null) ? state.pattern.mJinkFreq : 5.5;
-        uniforms.uMJinkPh.value = (state.pattern && state.pattern.mJinkPh != null) ? state.pattern.mJinkPh : 0.0;
-        uniforms.uMBreathAmp.value = (state.pattern && state.pattern.mBreathAmp != null) ? state.pattern.mBreathAmp : 1.0;
-        uniforms.uMScoutAmp.value = (state.pattern && state.pattern.mScoutAmp != null) ? state.pattern.mScoutAmp : 0.0;
-        uniforms.uMMergeTime.value = (state.pattern && state.pattern.mMergeTime != null) ? state.pattern.mMergeTime : 6.8;
-        uniforms.uMPodAngle.value = (state.pattern && state.pattern.mPodAngle != null) ? state.pattern.mPodAngle : 0.0;
         // Torus knot auto-calibration: scale the trefoil from the live
         // camera frustum so it stays centered and covers over half the stage.
         {
@@ -4482,6 +4238,17 @@ function animate() {
             const origin = explosionOrigin || posHome;
             const tDrift = (activeStyle === 0 || activeStyle === 3 || activeStyle === -1) ? 3.0 : 0.0;
 
+            if (elapsed >= 0.0 && activeStyle === 5) {
+                if (cpuFlock.initializedToken !== physics.motionToken || cpuFlock.count !== count) {
+                    resetMurmurationState(cpuFlock, posHome, origin, count, pat, physics.motionToken);
+                }
+                stepMurmurationFlock(cpuFlock, posHome, dt, elapsed, pat, null);
+                if (cpuFlock.predatorStrike.active && !state.dodgeEmbersFired) {
+                    state.dodgeEmbersFired = true;
+                    spawnStartleSparks(cpuFlock.predatorStrike);
+                }
+            }
+
             for (let i = 0; i < count; i++) {
                 const ix = i * 3, iy = ix + 1, iz = ix + 2;
                 let bx, by, bz;
@@ -4517,12 +4284,9 @@ function animate() {
                         );
                         bx = _fallbackRes.x; by = _fallbackRes.y; bz = _fallbackRes.z;
                     } else if (activeStyle === 5) {
-                        evaluateMurmurationParticle(
-                            i, posHome[ix], posHome[iy], posHome[iz],
-                            (randomSpeed ? randomSpeed[i] : 1.0) * 0.35 + 0.85,
-                            elapsed, pat, _fallbackRes
-                        );
-                        bx = _fallbackRes.x; by = _fallbackRes.y; bz = _fallbackRes.z;
+                        bx = cpuFlock.pos[ix];
+                        by = cpuFlock.pos[iy];
+                        bz = cpuFlock.pos[iz];
                     } else {
                         const maxDist = randomSpeed[i] * activeMaxDistMult;
                         evaluateExplosionParticle(
@@ -4641,6 +4405,7 @@ async function init() {
                 springDisp,
                 springVel,
                 travelRadius,
+                predatorStrike,
                 sourceGeneration,
                 motionToken
             } = e.data;
@@ -4681,6 +4446,12 @@ async function init() {
                 // Track the actual distance particles travelled (used for recovery).
                 if (typeof travelRadius === 'number' && travelRadius > 0) {
                     state.actualTravelRadius = travelRadius;
+                }
+
+                // Trigger startle sparks at the exact live predator strike coordinates.
+                if (predatorStrike && !state.dodgeEmbersFired) {
+                    state.dodgeEmbersFired = true;
+                    spawnStartleSparks(predatorStrike);
                 }
 
                 // The resident geometry buffers are never transferred, so they stay valid
@@ -4901,9 +4672,9 @@ window.__artzDebug = {
         const origin = physics.explosionOrigin;
         const count = Math.min(limit * 3, home ? home.length : 0);
         let position = render.particles?.geometry.attributes.position.array;
-        if (state.gpuPhysics && physics.explosionStartTime >= 0 && home) {
+        const activeStyle = physics.activeStyle >= 0 ? physics.activeStyle : state.motionStyle;
+        if (state.gpuPhysics && activeStyle !== 5 && physics.explosionStartTime >= 0 && home) {
             const elapsed = render.clock.getElapsedTime() - physics.explosionStartTime;
-            const activeStyle = physics.activeStyle >= 0 ? physics.activeStyle : state.motionStyle;
             const activeExpDuration = state.activeExpansionDuration || state.expansionDuration;
             const activeContrDuration = state.activeContractionDuration || state.contractionDuration;
             const activeMaxDistMult = state.activeMaxDist || state.explosionMaxDistMultiplier;
@@ -4920,8 +4691,6 @@ window.__artzDebug = {
                     evaluateKineticParticle(i, home[ix], home[iy], home[iz], (physics.randomSpeed ? physics.randomSpeed[i] : 1.0) * 0.35 + 0.85, elapsed, state.pattern, _res);
                 } else if (activeStyle === 4) {
                     evaluateTorusParticle(i, home[ix], home[iy], home[iz], (physics.randomSpeed ? physics.randomSpeed[i] : 1.0) * 0.35 + 0.85, elapsed, state.pattern, _res);
-                } else if (activeStyle === 5) {
-                    evaluateMurmurationParticle(i, home[ix], home[iy], home[iz], (physics.randomSpeed ? physics.randomSpeed[i] : 1.0) * 0.35 + 0.85, elapsed, state.pattern, _res);
                 } else {
                     const maxDist = (physics.randomSpeed ? physics.randomSpeed[i] : 1.0) * activeMaxDistMult;
                     const orig = origin || home;

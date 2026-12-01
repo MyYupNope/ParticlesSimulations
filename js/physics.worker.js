@@ -12,7 +12,9 @@ import {
     evaluateKineticParticle,
     evaluateExplosionParticle,
     evaluateTorusParticle,
-    evaluateMurmurationParticle,
+    createMurmurationState,
+    resetMurmurationState,
+    stepMurmurationFlock,
     rippleOffset,
     hasActiveRipples
 } from './physics-math.js';
@@ -29,6 +31,7 @@ let activeWorkerBreeze = null;  // Cached pattern style for the current explosio
 let pattern = {};               // Pattern parameters from CONFIG.presets
 let maxTravelSq = 0;            // Peak squared displacement measured during the current blast
 let lastMotionToken = -1;       // Generation tracker for distinct blast phases
+const workerFlock = createMurmurationState();
 
 const DIRECTIONS_VERIFY = 384;
 const _workerRes = { x: 0, y: 0, z: 0 };
@@ -139,6 +142,10 @@ self.onmessage = function (e) {
             randomSpeed[i] = explosionSpeedMin + Math.random() * explosionSpeedRange;
         }
 
+        if (style === 5 && posHome) {
+            resetMurmurationState(workerFlock, posHome, explosionOrigin, count, pattern, motionToken);
+        }
+
         const verifyCount = Math.min(count, DIRECTIONS_VERIFY);
         const sample = new Float32Array(verifyCount * 3);
         sample.set(randomDir.subarray(0, verifyCount * 3));
@@ -191,6 +198,21 @@ self.onmessage = function (e) {
             && funnelRadialX
             && funnelRadialZ;
 
+        let predatorStrike = null;
+        if (isExploding && activeStyle === 5) {
+            if (workerFlock.initializedToken !== motionToken || workerFlock.count !== count) {
+                resetMurmurationState(workerFlock, posHome, origin, count, pattern, motionToken);
+            }
+            stepMurmurationFlock(workerFlock, posHome, dt, elapsed, pattern, null);
+            if (workerFlock.predatorStrike.active) {
+                predatorStrike = {
+                    x: workerFlock.predatorStrike.x,
+                    y: workerFlock.predatorStrike.y,
+                    z: workerFlock.predatorStrike.z
+                };
+            }
+        }
+
         const dt60 = dt * 60;
 
         for (let i = 0; i < count; i++) {
@@ -228,12 +250,9 @@ self.onmessage = function (e) {
                     );
                     bx = _workerRes.x; by = _workerRes.y; bz = _workerRes.z;
                 } else if (activeStyle === 5) {
-                    evaluateMurmurationParticle(
-                        i, posHome[ix], posHome[iy], posHome[iz],
-                        (randomSpeed ? randomSpeed[i] : 1.0) * 0.35 + 0.85,
-                        elapsed, pattern, _workerRes
-                    );
-                    bx = _workerRes.x; by = _workerRes.y; bz = _workerRes.z;
+                    bx = workerFlock.pos[ix];
+                    by = workerFlock.pos[iy];
+                    bz = workerFlock.pos[iz];
                 } else {
                     const maxDist = randomSpeed[i] * explosionMaxDistMultiplier;
                     evaluateExplosionParticle(
@@ -289,6 +308,7 @@ self.onmessage = function (e) {
             springDisp,
             springVel,
             travelRadius: Math.sqrt(maxTravelSq),
+            predatorStrike,
             sourceGeneration: updateSourceGeneration,
             motionToken,
             seq

@@ -463,164 +463,492 @@ export function evaluateTorusParticle(i, hx, hy, hz, cd, elapsed, cfg, out) {
 }
 
 // ---------------------------------------------
-// Style 5: MURMURATION — the sculpture takes flight as a starling flock
+// Style 5: MURMURATION — Emergent 3D Spatial-Grid Boids Flock
 // ---------------------------------------------
-// Timeline (must match CONFIG.presets.MURMURATION, totalExplosionDuration, and audio):
-//   Phase 1 Take-off  0.0 -> 2.0s   launch ripple sweeping left to right
-//   Phase 2 Flight    2.0 -> 9.0s   Lissajous flock path + whip jinks + churn +
-//                                   boil turbulence + darting scouts + snap turns,
-//                                   split/merge, and randomized predator dodges
-//   Phase 3 Settle    9.0 -> 12.0s  flock decelerates and spirals toward origin
-//   Phase 4 Landing  12.0 -> 14.0s staggered glide home with soft touchdown
-// Flocking is emulated statelessly: a shared analytic flight plan plus a
-// divergence-free style churn field keyed on slot coordinates, so every frame
-// is a pure function of (i, home, elapsed, plan).
+// Stateful O(N) Eulerian-Lagrangian Boids simulation executed identically on
+// the physics Web Worker and the main-thread CPU fallback (Style 5 bypasses GPU
+// vertex kinematics so every bird carries persistent 3D position & velocity).
 //
-// The flight plan AND the event schedule are randomized per blast:
-// triggerExplosion writes mSweep*/mFreq*/mPh*/mLaunchDir plus mTurn*/mSplit*/
-// mDodge*/mBoil*/mChurnMult/mFlutterMult/mJink*/mBreathAmp into state.pattern
-// (reaching the worker via the 'randomize' message and the CPU fallback via
-// state.pattern), so every murmuration flies a different choreography.
-// Missing fields fall back to defaults that reproduce the pre-upgrade sweep.
+// Timeline (must match CONFIG.presets.MURMURATION, totalExplosionDuration = 14s, and audio):
+//   Phase 1 Take-off  0.0 -> 2.0s   contiguous spatial lift-off cascade into climb
+//   Phase 2 Flight    2.0 -> 9.5s   collective alignment, ribbon cohesion, pressure
+//                                   separation, sky containment, and falcon dives
+//   Phase 3 Settle    9.5 -> 12.0s  tightening roosting spiral & deceleration
+//   Phase 4 Landing  12.0 -> 14.0s  staggered quintic glide home (exact rest at 14s)
 
-export function evaluateMurmurationParticle(i, hx, hy, hz, cd, elapsed, cfg, out) {
-    const t1 = 2.0;  // Phase 1: Launch & Pod Separation (0.0 -> 2.0s)
-    const t2 = 7.0;  // Phase 2: Independent Flanking -> Mid-Flight Merge -> Re-separation (2.0 -> 9.0s)
-    const t3 = 3.0;  // Phase 3: Settle & Harmonized Swarm (9.0 -> 12.0s)
-    const t4 = 2.0;  // Phase 4: Precision Landing (12.0 -> 14.0s)
+const FLOCK_GX = 28;
+const FLOCK_GY = 18;
+const FLOCK_GZ = 16;
+const FLOCK_GCELLS = FLOCK_GX * FLOCK_GY * FLOCK_GZ;
+
+const FLOCK_MIN_X = -48.0, FLOCK_MAX_X = 48.0;
+const FLOCK_MIN_Y = -28.0, FLOCK_MAX_Y = 28.0;
+const FLOCK_MIN_Z = -24.0, FLOCK_MAX_Z = 24.0;
+const FLOCK_INV_DX = (FLOCK_GX - 1) / (FLOCK_MAX_X - FLOCK_MIN_X);
+const FLOCK_INV_DY = (FLOCK_GY - 1) / (FLOCK_MAX_Y - FLOCK_MIN_Y);
+const FLOCK_INV_DZ = (FLOCK_GZ - 1) / (FLOCK_MAX_Z - FLOCK_MIN_Z);
+
+export function createMurmurationState() {
+    return {
+        capacity: 0,
+        count: 0,
+        initializedToken: -1,
+        pos: null,
+        freePos: null,
+        vel: null,
+        launchDelay: null,
+        landDelay: null,
+        speedScale: null,
+        cohortBias: null,
+        simElapsed: 0,
+        centroidX: 0,
+        centroidY: 2.0,
+        centroidZ: 0,
+        strike1Fired: false,
+        strike2Fired: false,
+        // Pre-allocated 3D spatial grid buffers (ping-ponged for separable smoothing)
+        gMassA: new Float32Array(FLOCK_GCELLS),
+        gVxA: new Float32Array(FLOCK_GCELLS),
+        gVyA: new Float32Array(FLOCK_GCELLS),
+        gVzA: new Float32Array(FLOCK_GCELLS),
+        gMassB: new Float32Array(FLOCK_GCELLS),
+        gVxB: new Float32Array(FLOCK_GCELLS),
+        gVyB: new Float32Array(FLOCK_GCELLS),
+        gVzB: new Float32Array(FLOCK_GCELLS),
+        predatorStrike: { active: false, x: 0, y: 0, z: 0 }
+    };
+}
+
+export function resetMurmurationState(flock, posHome, explosionOrigin, count, cfg, motionToken) {
+    if (!flock || !posHome || count <= 0) return;
+
+    if (flock.capacity < count) {
+        flock.pos = new Float32Array(count * 3);
+        flock.freePos = new Float32Array(count * 3);
+        flock.vel = new Float32Array(count * 3);
+        flock.launchDelay = new Float32Array(count);
+        flock.landDelay = new Float32Array(count);
+        flock.speedScale = new Float32Array(count);
+        flock.cohortBias = new Float32Array(count);
+        flock.capacity = count;
+    }
+    flock.count = count;
+    flock.initializedToken = motionToken;
+    flock.simElapsed = 0;
+    flock.strike1Fired = false;
+    flock.strike2Fired = false;
+    flock.predatorStrike.active = false;
 
     const c = cfg || {};
-    // Per-blast randomized trajectory & novelty parameters
-    const swX = (c.mSweepX != null) ? c.mSweepX : 28.0;
-    const swY = (c.mSweepY != null) ? c.mSweepY : 7.0;
-    const swZ = (c.mSweepZ != null) ? c.mSweepZ : 16.0;
-    const fX = (c.mFreqX != null) ? c.mFreqX : 0.52;
-    const fY = (c.mFreqY != null) ? c.mFreqY : 0.95;
-    const fZ = (c.mFreqZ != null) ? c.mFreqZ : 0.46;
-    const phX = (c.mPhX != null) ? c.mPhX : 0.0;
-    const phY = (c.mPhY != null) ? c.mPhY : 1.2;
-    const phZ = (c.mPhZ != null) ? c.mPhZ : 2.4;
-    const launchDir = (c.mLaunchDir != null) ? c.mLaunchDir : 1.0;
-    const turnDir = (c.mTurnDir != null) ? c.mTurnDir : 1.0;
-    const breathAmp = (c.mBreathAmp != null) ? c.mBreathAmp : 1.0;
-    const jinkAmp = (c.mJinkAmp != null) ? c.mJinkAmp : 1.0;
-    const podRot = (c.mPodAngle != null) ? c.mPodAngle : 0.0;
-    const mergeCenter = (c.mMergeTime != null) ? c.mMergeTime : 6.8;
+    const launchDir = (c.flockLaunchDir != null) ? c.flockLaunchDir : 1.0;
+    const origin = explosionOrigin || posHome;
 
-    const p1h = ((i * 37.119) % 100.0) / 100.0;
-    const p2h = ((i * 61.19) % 100.0) / 100.0;
-    const p3h = ((i * 83.11) % 100.0) / 100.0;
-    const p4h = ((i * 53.17) % 100.0) / 100.0;
+    // Seed each bird at its exact visible origin with spatially contiguous
+    // take-off delays (adjacent pixels lift off together as cohorts).
+    let cx = 0, cy = 0, cz = 0;
+    for (let i = 0; i < count; i++) {
+        const ix = i * 3, iy = ix + 1, iz = ix + 2;
+        const ox = origin[ix], oy = origin[iy], oz = origin[iz];
+        const hx = posHome[ix], hy = posHome[iy];
+        flock.pos[ix] = ox;
+        flock.pos[iy] = oy;
+        flock.pos[iz] = oz;
+        flock.freePos[ix] = ox;
+        flock.freePos[iy] = oy;
+        flock.freePos[iz] = oz;
+        flock.vel[ix] = 0;
+        flock.vel[iy] = 0;
+        flock.vel[iz] = 0;
 
-    // Staggered launch delay
-    const sweepCoord = (launchDir > 0.0) ? (hx + 45.0) : (45.0 - hx);
-    const delay = sweepCoord * 0.010 + p2h * 0.35;
-    const lt = elapsed - delay;
-    if (lt <= 0.0) {
-        if (out) { out.x = hx; out.y = hy; out.z = hz; return out; }
-        return { x: hx, y: hy, z: hz };
+        cx += ox; cy += oy; cz += oz;
+
+        // Deterministic organic hash per slot without Math.random() inside loops
+        const h1 = ((i * 0.61803398875) % 1 + 1) % 1;
+        const h2 = ((i * 0.75487766625) % 1 + 1) % 1;
+        const sweepCoord = (launchDir > 0) ? (hx + 42.0) : (42.0 - hx);
+        const normSweep = Math.max(0.0, Math.min(1.0, sweepCoord / 84.0));
+        const vertWave = 0.08 * Math.sin(hy * 0.25 + hx * 0.08);
+        flock.launchDelay[i] = Math.max(0.0, Math.min(1.35, normSweep * 0.95 + vertWave + h1 * 0.22));
+        flock.landDelay[i] = (1.0 - normSweep) * 0.35 + h2 * 0.25;
+        flock.speedScale[i] = 0.90 + h1 * 0.22;
+        flock.cohortBias[i] = Math.sin(hx * 0.14 + hy * 0.18);
     }
 
-    let lb = Math.min(1.0, lt / 1.0);
-    lb = lb * lb * (3.0 - 2.0 * lb);
-    const hop = Math.sin(Math.min(1.0, lt / 1.0) * Math.PI) * 1.8;
+    const invN = 1.0 / count;
+    flock.centroidX = cx * invN;
+    flock.centroidY = cy * invN;
+    flock.centroidZ = cz * invN;
+}
 
-    const te = elapsed * cd;
+function smoothGridAxis(srcM, srcX, srcY, srcZ, dstM, dstX, dstY, dstZ, axis) {
+    const strideY = FLOCK_GX;
+    const strideZ = FLOCK_GX * FLOCK_GY;
+    for (let z = 0; z < FLOCK_GZ; z++) {
+        const zPrev = (z > 0) ? -strideZ : 0;
+        const zNext = (z < FLOCK_GZ - 1) ? strideZ : 0;
+        const zBase = z * strideZ;
+        for (let y = 0; y < FLOCK_GY; y++) {
+            const yPrev = (y > 0) ? -strideY : 0;
+            const yNext = (y < FLOCK_GY - 1) ? strideY : 0;
+            const yBase = zBase + y * strideY;
+            for (let x = 0; x < FLOCK_GX; x++) {
+                const idx = yBase + x;
+                let prev = idx, next = idx;
+                if (axis === 0) {
+                    if (x > 0) prev = idx - 1;
+                    if (x < FLOCK_GX - 1) next = idx + 1;
+                } else if (axis === 1) {
+                    prev = idx + yPrev;
+                    next = idx + yNext;
+                } else {
+                    prev = idx + zPrev;
+                    next = idx + zNext;
+                }
+                dstM[idx] = 0.25 * srcM[prev] + 0.50 * srcM[idx] + 0.25 * srcM[next];
+                dstX[idx] = 0.25 * srcX[prev] + 0.50 * srcX[idx] + 0.25 * srcX[next];
+                dstY[idx] = 0.25 * srcY[prev] + 0.50 * srcY[idx] + 0.25 * srcY[next];
+                dstZ[idx] = 0.25 * srcZ[prev] + 0.50 * srcZ[idx] + 0.25 * srcZ[next];
+            }
+        }
+    }
+}
 
-    // Swarm Base Path Center C(t)
-    const Cx = swX * Math.sin(fX * te + phX);
-    const Cy = swY * Math.sin(fY * te + phY) + 2.5 * Math.cos(0.35 * te);
-    const Cz = swZ * Math.cos(fZ * te + phZ);
+function stepFlockSubstep(flock, posHome, subDt, elapsed, cfg) {
+    const count = flock.count;
+    const pos = flock.pos;
+    const freePos = flock.freePos;
+    const vel = flock.vel;
+    const launchDelay = flock.launchDelay;
+    const landDelay = flock.landDelay;
+    const speedScale = flock.speedScale;
+    const cohortBias = flock.cohortBias;
 
-    // Analytic Velocity / Tangent Vector along Path
-    const Vx = swX * fX * Math.cos(fX * te + phX);
-    const Vy = swY * fY * Math.cos(fY * te + phY) - 0.88 * Math.sin(0.35 * te);
-    const Vz = -swZ * fZ * Math.sin(fZ * te + phZ);
-    const speed = Math.sqrt(Vx * Vx + Vy * Vy + Vz * Vz) || 1.0;
-    const tx = Vx / speed, ty = Vy / speed, tz = Vz / speed;
+    const c = cfg || {};
+    const launchDir = (c.flockLaunchDir != null) ? c.flockLaunchDir : 1.0;
+    const swirlDir = (c.flockSwirlDir != null) ? c.flockSwirlDir : 1.0;
+    const strike1T = (c.flockStrike1T != null) ? c.flockStrike1T : 3.8;
+    const strike2T = (c.flockStrike2T != null) ? c.flockStrike2T : 7.2;
+    const dive1Angle = (c.flockDive1Angle != null) ? c.flockDive1Angle : 0.45;
+    const dive2Angle = (c.flockDive2Angle != null) ? c.flockDive2Angle : -0.65;
+    const cruiseBase = (c.flockCruiseSpeed != null) ? c.flockCruiseSpeed : 18.5;
 
-    // Smooth Orthogonal Normal & Binormal (singularity-free)
-    const roll = (0.50 * te + phX * 0.5) * turnDir;
-    const pitch = 0.30 * te + phY * 0.5;
-    const nx = Math.cos(roll) * (1.0 - ty * ty * 0.5);
-    const ny = Math.sin(pitch) * 0.7;
-    const nz = -Math.sin(roll);
-    const nLen = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1.0;
-    const unx = nx / nLen, uny = ny / nLen, unz = nz / nLen;
+    const gMassA = flock.gMassA, gVxA = flock.gVxA, gVyA = flock.gVyA, gVzA = flock.gVzA;
+    const gMassB = flock.gMassB, gVxB = flock.gVxB, gVyB = flock.gVyB, gVzB = flock.gVzB;
 
-    const bx = uny * tz - unz * ty;
-    const by = unz * tx - unx * tz;
-    const bz = unx * ty - uny * tx;
+    gMassA.fill(0); gVxA.fill(0); gVyA.fill(0); gVzA.fill(0);
 
-    // 2 Distinct Murmuration Pods: Pod +1 and Pod -1
-    const podSide = (i % 2 === 0) ? 1.0 : -1.0;
+    const strideY = FLOCK_GX;
+    const strideZ = FLOCK_GX * FLOCK_GY;
 
-    // Smooth Mid-Flight Merge & Re-separation Bell Curve (Peak at mergeCenter ~6.8s)
-    const uM = (elapsed - mergeCenter) / 1.6;
-    const mergeEnvelope = Math.exp(-uM * uM);
+    // 1. Deposit airborne birds into the 3D Eulerian spatial grid and compute live centroid
+    let sumX = 0, sumY = 0, sumZ = 0, airCount = 0;
+    for (let i = 0; i < count; i++) {
+        if (elapsed <= launchDelay[i]) continue;
+        const ix = i * 3, iy = ix + 1, iz = ix + 2;
+        const px = pos[ix], py = pos[iy], pz = pos[iz];
+        sumX += px; sumY += py; sumZ += pz;
+        airCount++;
 
-    // Flocking pod separation: contracts smoothly to 0 during merge, expands during independent flight
-    const independentSep = (7.5 + 3.0 * breathAmp) * (1.0 - mergeEnvelope);
-    const flankAngle = 0.85 * te * turnDir + podRot;
+        let gx = Math.floor((px - FLOCK_MIN_X) * FLOCK_INV_DX);
+        let gy = Math.floor((py - FLOCK_MIN_Y) * FLOCK_INV_DY);
+        let gz = Math.floor((pz - FLOCK_MIN_Z) * FLOCK_INV_DZ);
+        if (gx < 0) gx = 0; else if (gx >= FLOCK_GX) gx = FLOCK_GX - 1;
+        if (gy < 0) gy = 0; else if (gy >= FLOCK_GY) gy = FLOCK_GY - 1;
+        if (gz < 0) gz = 0; else if (gz >= FLOCK_GZ) gz = FLOCK_GZ - 1;
 
-    const podOffsetX = (unx * Math.cos(flankAngle) + bx * Math.sin(flankAngle)) * (podSide * independentSep);
-    const podOffsetY = (uny * Math.cos(flankAngle) + by * Math.sin(flankAngle)) * (podSide * independentSep);
-    const podOffsetZ = (unz * Math.cos(flankAngle) + bz * Math.sin(flankAngle)) * (podSide * independentSep);
-
-    // Dynamic 3D Stretching & Concentration:
-    const speedFactor = Math.min(1.0, speed / 14.0);
-    const stretchLongitudinal = (0.9 + 2.0 * speedFactor * breathAmp) * (1.0 - 0.30 * mergeEnvelope);
-    const blobRadiusScale = (1.0 + 0.50 * mergeEnvelope);
-    const stretchLateral = blobRadiusScale / Math.sqrt(Math.max(0.4, stretchLongitudinal));
-
-    // True 3D Solid Volumetric Dispersion (Gaussian-like core, NO hollow rings)
-    const baseRadius = Math.cbrt(p1h) * (4.8 + 2.4 * p4h) * stretchLateral;
-    const theta0 = p2h * 6.283185;
-    const cosPhi0 = (p3h - 0.5) * 2.0; // [-1, 1]
-    const sinPhi0 = Math.sqrt(Math.max(0.0, 1.0 - cosPhi0 * cosPhi0));
-
-    // Fluid-like 3D Convolution: Bounded phase integration
-    const swirlAngle = (2.2 + 1.2 * p1h) * turnDir * te + p2h * 6.28 + 0.12 * hx;
-    const thetaConvolute = theta0 + swirlAngle;
-
-    const morphX = 1.0 + 0.25 * Math.sin(1.8 * te + p3h * 3.14);
-    const morphY = 1.0 + 0.25 * Math.cos(2.2 * te + p1h * 3.14);
-
-    const localTan = (baseRadius * sinPhi0 * Math.cos(thetaConvolute)) * stretchLongitudinal;
-    const localNorm = (baseRadius * sinPhi0 * Math.sin(thetaConvolute) * morphX);
-    const localBinorm = (baseRadius * cosPhi0 * morphY);
-
-    // Shearing & Internal Eddy Waves
-    const shearWave = Math.sin(0.18 * (hx + Cx) - 2.2 * te + podSide * 1.5) * (1.6 * jinkAmp);
-    const churnX = Math.sin(2.4 * te + p1h * 6.28 + hx * 0.08) * (1.2 * jinkAmp);
-    const churnY = Math.cos(2.8 * te + p2h * 6.28 + hy * 0.08) * (0.9 * jinkAmp);
-    const churnZ = Math.sin(2.1 * te + p3h * 6.28 + hz * 0.08) * (1.2 * jinkAmp);
-
-    // Assemble 3D World Position of the Volumetric Morphing Blob
-    let Px = Cx + podOffsetX + tx * localTan + unx * localNorm + bx * (localBinorm + shearWave) + churnX;
-    let Py = Cy + podOffsetY + ty * localTan + uny * localNorm + by * (localBinorm + shearWave) + churnY + hop;
-    let Pz = Cz + podOffsetZ + tz * localTan + unz * localNorm + bz * (localBinorm + shearWave) + churnZ;
-
-    // Phase 4: Precision Landing Blend (12.0 -> 14.0s)
-    let rx = Px, ry = Py, rz = Pz;
-    if (elapsed >= (t1 + t2 + t3)) {
-        const tau4 = elapsed - (t1 + t2 + t3);
-        const st = p2h * 0.35;
-        let q = Math.max(0.0, Math.min(1.0, (tau4 - st) / (t4 - st)));
-        const e4 = q * q * q * (q * (q * 6.0 - 15.0) + 10.0);
-        rx = Px + (hx - Px) * e4;
-        ry = Py + (hy - Py) * e4;
-        rz = Pz + (hz - Pz) * e4;
+        const cell = gz * strideZ + gy * strideY + gx;
+        gMassA[cell] += 1.0;
+        gVxA[cell] += vel[ix];
+        gVyA[cell] += vel[iy];
+        gVzA[cell] += vel[iz];
     }
 
-    if (lb < 1.0) {
-        rx = hx + (rx - hx) * lb;
-        ry = hy + (ry - hy) * lb;
-        rz = hz + (rz - hz) * lb;
+    if (airCount > 0) {
+        const invAir = 1.0 / airCount;
+        flock.centroidX = sumX * invAir;
+        flock.centroidY = sumY * invAir;
+        flock.centroidZ = sumZ * invAir;
     }
 
-    if (out) { out.x = rx; out.y = ry; out.z = rz; return out; }
-    return { x: rx, y: ry, z: rz };
+    // 2. Separable 3D smoothing (X -> B, Y -> A, Z -> B): B holds the smooth field
+    smoothGridAxis(gMassA, gVxA, gVyA, gVzA, gMassB, gVxB, gVyB, gVzB, 0);
+    smoothGridAxis(gMassB, gVxB, gVyB, gVzB, gMassA, gVxA, gVyA, gVzA, 1);
+    smoothGridAxis(gMassA, gVxA, gVyA, gVzA, gMassB, gVxB, gVyB, gVzB, 2);
+
+    // Phase envelopes (0-2s Take-off, 2-9.5s Flight, 9.5-12s Settle, 12-14s Landing)
+    const settleU = Math.max(0.0, Math.min(1.0, (elapsed - 9.5) / 2.5));
+    const settleSmooth = settleU * settleU * (3.0 - 2.0 * settleU);
+    const flightWeight = 1.0 - settleSmooth;
+
+    // Slow sky-stage swoop target so the flock weaves across the viewport organically
+    const skyTargetX = Math.sin(elapsed * 0.55 * swirlDir) * 14.0;
+    const skyTargetY = 3.0 + Math.sin(elapsed * 0.85 + 0.7) * 5.5;
+    const skyTargetZ = Math.cos(elapsed * 0.48 * swirlDir) * 8.0;
+
+    // Predator dive state (two fast falcon swoops piercing the live centroid)
+    let predActive = false;
+    let predX = 0, predY = 0, predZ = 0, predDx = 0, predDy = -1, predDz = 0;
+    const diveWindow = 0.65;
+
+    let activeDiveU = -1;
+    let activeDiveAng = 0;
+    if (elapsed >= strike1T - 0.15 && elapsed <= strike1T + diveWindow) {
+        activeDiveU = (elapsed - (strike1T - 0.15)) / (diveWindow + 0.15);
+        activeDiveAng = dive1Angle;
+        if (!flock.strike1Fired && elapsed >= strike1T) {
+            flock.strike1Fired = true;
+            flock.predatorStrike.active = true;
+            flock.predatorStrike.x = flock.centroidX;
+            flock.predatorStrike.y = flock.centroidY;
+            flock.predatorStrike.z = flock.centroidZ;
+        }
+    } else if (elapsed >= strike2T - 0.15 && elapsed <= strike2T + diveWindow) {
+        activeDiveU = (elapsed - (strike2T - 0.15)) / (diveWindow + 0.15);
+        activeDiveAng = dive2Angle;
+        if (!flock.strike2Fired && elapsed >= strike2T) {
+            flock.strike2Fired = true;
+        }
+    }
+
+    if (activeDiveU >= 0 && settleU < 0.3) {
+        predActive = true;
+        const ca = Math.cos(activeDiveAng), sa = Math.sin(activeDiveAng);
+        predDx = sa * 0.75;
+        predDy = -0.82;
+        predDz = ca * 0.45;
+        const dl = Math.hypot(predDx, predDy, predDz) || 1.0;
+        predDx /= dl; predDy /= dl; predDz /= dl;
+
+        const travel = (activeDiveU - 0.45) * 44.0;
+        predX = flock.centroidX + predDx * travel;
+        predY = flock.centroidY + predDy * travel;
+        predZ = flock.centroidZ + predDz * travel;
+    }
+
+    // Target mean density scale (prevents collapse regardless of N=15k vs N=30k)
+    const rhoMax = Math.max(2.5, count / 1600.0);
+    const invMinSpeedBase = 1.0;
+    const alignGain = 7.2 * (1.0 - 0.45 * settleSmooth);
+    const cohesionGain = 4.6;
+    const sepGain = 11.5;
+
+    // 3. Integrate each bird under collective Boids forces
+    for (let i = 0; i < count; i++) {
+        const ix = i * 3, iy = ix + 1, iz = ix + 2;
+        const dtLift = elapsed - launchDelay[i];
+        if (dtLift <= 0.0) {
+            continue;
+        }
+
+        let px = freePos[ix], py = freePos[iy], pz = freePos[iz];
+        let vx = vel[ix], vy = vel[iy], vz = vel[iz];
+
+        // Smooth take-off impulse over the first 0.35s after a bird lifts off
+        if (dtLift < 0.35 && vx === 0 && vy === 0 && vz === 0) {
+            vx = launchDir * (6.0 + 3.0 * cohortBias[i]);
+            vy = 9.0 + 2.5 * speedScale[i];
+            vz = 3.5 * cohortBias[i];
+        }
+
+        // Grid lookup for local velocity & density gradients
+        let gx = Math.floor((px - FLOCK_MIN_X) * FLOCK_INV_DX);
+        let gy = Math.floor((py - FLOCK_MIN_Y) * FLOCK_INV_DY);
+        let gz = Math.floor((pz - FLOCK_MIN_Z) * FLOCK_INV_DZ);
+        if (gx < 1) gx = 1; else if (gx > FLOCK_GX - 2) gx = FLOCK_GX - 2;
+        if (gy < 1) gy = 1; else if (gy > FLOCK_GY - 2) gy = FLOCK_GY - 2;
+        if (gz < 1) gz = 1; else if (gz > FLOCK_GZ - 2) gz = FLOCK_GZ - 2;
+
+        const cell = gz * strideZ + gy * strideY + gx;
+        const localMass = gMassB[cell];
+
+        let ax = 0, ay = 0, az = 0;
+
+        if (localMass > 0.01) {
+            // (a) Alignment with local neighborhood heading
+            const invM = 1.0 / localMass;
+            const lvX = gVxB[cell] * invM;
+            const lvY = gVyB[cell] * invM;
+            const lvZ = gVzB[cell] * invM;
+            ax += (lvX - vx) * alignGain;
+            ay += (lvY - vy) * alignGain;
+            az += (lvZ - vz) * alignGain;
+
+            // Density gradient (+grad attracts into filaments; -grad prevents collapse)
+            const gradX = gMassB[cell + 1] - gMassB[cell - 1];
+            const gradY = gMassB[cell + strideY] - gMassB[cell - strideY];
+            const gradZ = gMassB[cell + strideZ] - gMassB[cell - strideZ];
+
+            // (b) Separation pressure where local bird density exceeds rhoMax
+            if (localMass > rhoMax) {
+                const over = Math.min(3.0, (localMass - rhoMax) / rhoMax);
+                ax -= gradX * (sepGain * over / (localMass + 1.0));
+                ay -= gradY * (sepGain * over / (localMass + 1.0));
+                az -= gradZ * (sepGain * over / (localMass + 1.0));
+            } else {
+                // (c) Cohesion: gentle pull up local density gradient + broader 2-cell pull
+                const gx2m = Math.max(0, gx - 2), gx2p = Math.min(FLOCK_GX - 1, gx + 2);
+                const gy2m = Math.max(0, gy - 2), gy2p = Math.min(FLOCK_GY - 1, gy + 2);
+                const gz2m = Math.max(0, gz - 2), gz2p = Math.min(FLOCK_GZ - 1, gz + 2);
+                const bGradX = gMassB[gz * strideZ + gy * strideY + gx2p] - gMassB[gz * strideZ + gy * strideY + gx2m];
+                const bGradY = gMassB[gz * strideZ + gy2p * strideY + gx] - gMassB[gz * strideZ + gy2m * strideY + gx];
+                const bGradZ = gMassB[gz2p * strideZ + gy * strideY + gx] - gMassB[gz2m * strideZ + gy * strideY + gx];
+                const cScale = cohesionGain / (localMass + 1.5);
+                ax += (gradX * 0.5 + bGradX) * cScale;
+                ay += (gradY * 0.5 + bGradY) * cScale;
+                az += (gradZ * 0.5 + bGradZ) * cScale;
+            }
+        }
+
+        // (d) Macro sky-stage weave & flock cohesion anchor (keeps flock framed)
+        if (flightWeight > 0.01) {
+            const toSkyX = skyTargetX - px;
+            const toSkyY = skyTargetY - py;
+            const toSkyZ = skyTargetZ - pz;
+            ax += toSkyX * (0.42 * flightWeight);
+            ay += toSkyY * (0.55 * flightWeight);
+            az += toSkyZ * (0.48 * flightWeight);
+
+            // Gentle swirling thermal lift (creates classic ribbon banking loops)
+            const relX = px - flock.centroidX;
+            const relZ = pz - flock.centroidZ;
+            ax += (-relZ * swirlDir * 0.45 + cohortBias[i] * 1.4) * flightWeight;
+            az += (relX * swirlDir * 0.45) * flightWeight;
+        }
+
+        // Soft ellipsoidal sky boundary turn-back (prevents clipping off-screen)
+        const bxNorm = px / 38.0;
+        const byNorm = (py - 1.5) / 20.0;
+        const bzNorm = pz / 18.0;
+        const bDistSq = bxNorm * bxNorm + byNorm * byNorm + bzNorm * bzNorm;
+        if (bDistSq > 0.72) {
+            const push = (bDistSq - 0.72) * 18.0;
+            ax -= bxNorm * push;
+            ay -= byNorm * push;
+            az -= bzNorm * push;
+        }
+
+        // (e) Predator dive evasion ("flash expansion" & fountain split)
+        let panicBoost = 0.0;
+        if (predActive) {
+            const rx = px - predX, ry = py - predY, rz = pz - predZ;
+            const distSq = rx * rx + ry * ry + rz * rz;
+            const evadeRadius = 11.5;
+            if (distSq < evadeRadius * evadeRadius && distSq > 1e-4) {
+                const dist = Math.sqrt(distSq);
+                const falloff = 1.0 - dist / evadeRadius;
+                // Orthogonalize evasion vector against predator dive path -> crisp split
+                const dot = rx * predDx + ry * predDy + rz * predDz;
+                let ex = rx - predDx * dot;
+                let ey = ry - predDy * dot;
+                let ez = rz - predDz * dot;
+                const eLen = Math.hypot(ex, ey, ez);
+                if (eLen > 1e-4) {
+                    ex /= eLen; ey /= eLen; ez /= eLen;
+                } else {
+                    ex = (i % 2 === 0 ? 1 : -1); ey = 0.4; ez = 0.3;
+                }
+                const evadeForce = 95.0 * falloff * falloff;
+                ax += ex * evadeForce;
+                ay += ey * evadeForce;
+                az += ez * evadeForce;
+                panicBoost = falloff * 8.0;
+            }
+        }
+
+        // (f) Phase 3 Roosting Settle (9.5 -> 12.0s): tightening spiral above home
+        if (settleSmooth > 0.001) {
+            const rx = px, ry = py - 2.0, rz = pz;
+            ax += (-rx * 3.0 - rz * swirlDir * 1.8) * settleSmooth;
+            ay += (-ry * 3.0) * settleSmooth;
+            az += (-rz * 3.0 + rx * swirlDir * 1.8) * settleSmooth;
+        }
+
+        // Limit acceleration so birds bank smoothly rather than snapping
+        const aMag = Math.hypot(ax, ay, az);
+        const maxAccel = 48.0 + panicBoost * 6.0;
+        if (aMag > maxAccel) {
+            const sc = maxAccel / aMag;
+            ax *= sc; ay *= sc; az *= sc;
+        }
+
+        vx += ax * subDt;
+        vy += ay * subDt;
+        vz += az * subDt;
+
+        // Maintain aerodynamic airspeed band (ramps down cleanly during settle)
+        const targetCruise = (cruiseBase * speedScale[i] + panicBoost) * (1.0 - 0.58 * settleSmooth);
+        const minSpd = Math.max(2.5, targetCruise * 0.72 * invMinSpeedBase);
+        const maxSpd = Math.max(4.0, targetCruise * 1.28);
+        const spd = Math.hypot(vx, vy, vz);
+        if (spd > 1e-4) {
+            let clampedSpd = spd;
+            if (spd < minSpd) clampedSpd = spd + (minSpd - spd) * Math.min(1.0, subDt * 6.0);
+            else if (spd > maxSpd) clampedSpd = spd + (maxSpd - spd) * Math.min(1.0, subDt * 8.0);
+            const ratio = clampedSpd / spd;
+            vx *= ratio; vy *= ratio; vz *= ratio;
+        }
+
+        px += vx * subDt;
+        py += vy * subDt;
+        pz += vz * subDt;
+
+        // Smooth lift-in over first 0.25s from explosionOrigin
+        if (dtLift < 0.25) {
+            const liftT = dtLift / 0.25;
+            const lSmooth = liftT * liftT * (3.0 - 2.0 * liftT);
+            px = freePos[ix] + (px - freePos[ix]) * lSmooth;
+            py = freePos[iy] + (py - freePos[iy]) * lSmooth;
+            pz = freePos[iz] + (pz - freePos[iz]) * lSmooth;
+        }
+
+        // Persist continuous free-flight coordinate before applying Phase 4 glide blend
+        freePos[ix] = px;
+        freePos[iy] = py;
+        freePos[iz] = pz;
+
+        // Phase 4: Precision Perch Landing (12.0 -> 14.0s) — non-compounding C1 quintic blend
+        if (elapsed >= 12.0) {
+            const hx = posHome[ix], hy = posHome[iy], hz = posHome[iz];
+            const tau4 = elapsed - 12.0;
+            const st = landDelay[i];
+            const q = Math.max(0.0, Math.min(1.0, (tau4 - st) / (2.0 - st)));
+            const e4 = q * q * q * (q * (q * 6.0 - 15.0) + 10.0);
+            const glideDamp = Math.max(0.0, 1.0 - 2.6 * subDt);
+            vx *= glideDamp; vy *= glideDamp; vz *= glideDamp;
+            px = px + (hx - px) * e4;
+            py = py + (hy - py) * e4;
+            pz = pz + (hz - pz) * e4;
+        }
+
+        pos[ix] = px;
+        pos[iy] = py;
+        pos[iz] = pz;
+        vel[ix] = vx;
+        vel[iy] = vy;
+        vel[iz] = vz;
+    }
+}
+
+export function stepMurmurationFlock(flock, posHome, dt, elapsed, cfg, outPos) {
+    if (!flock || !flock.pos || !posHome || flock.count <= 0) return;
+
+    flock.predatorStrike.active = false;
+
+    // Advance substeps up to wall-clock elapsed (capped to keep CPU bounded)
+    const stepDt = Math.max(0.0, Math.min(dt > 0 ? dt : 1 / 60, 0.05));
+    const subCount = stepDt > 0.025 ? 2 : 1;
+    const subDt = stepDt / subCount;
+    const baseElapsed = Math.max(0.0, elapsed - stepDt);
+
+    for (let s = 0; s < subCount; s++) {
+        const subElapsed = Math.min(elapsed, baseElapsed + subDt * (s + 1));
+        stepFlockSubstep(flock, posHome, subDt, subElapsed, cfg);
+    }
+    flock.simElapsed = elapsed;
+
+    if (outPos && outPos.length >= flock.count * 3) {
+        outPos.set(flock.pos.subarray(0, flock.count * 3));
+    }
 }
 
 // ---------------------------------------------

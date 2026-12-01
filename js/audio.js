@@ -447,115 +447,139 @@ export function playExplosionSound(stateParam, estimatedRecovery) {
     }
 
     if (motionStyle === 5) {
-        // -- Braided Aurora Currents & Swarm Synthesizer (~14s) --
-        // Spatial Stereo Panner -> Laminar Flow Airframe -> 3-Voice Triadic Harmonic Chord Hum -> Touchdown Whisper
+        // -- Starling Murmuration Flock Synthesizer (~14s) --
+        // Stereo Doppler Panner -> Collective Wing-Beat Air Rush (AM-modulated) ->
+        // High Feather Whisper -> Timed Falcon Dive Whooshes -> Roosting Wind-Down
         const totalMurDur = 14.0;
         const pat = (s && s.pattern) || {};
-        const modeIndex = (pat.mModeIndex != null) ? pat.mModeIndex : Math.floor(Math.random() * 5);
-        const pSign = (pat.mLaunchDir != null && pat.mLaunchDir < 0) ? -1.0 : 1.0;
+        const pSign = (pat.flockLaunchDir != null && pat.flockLaunchDir < 0) ? -1.0 : 1.0;
+        const swirlSign = (pat.flockSwirlDir != null && pat.flockSwirlDir < 0) ? -1.0 : 1.0;
+        const strike1T = (pat.flockStrike1T != null) ? pat.flockStrike1T : 3.8;
+        const strike2T = (pat.flockStrike2T != null) ? pat.flockStrike2T : 7.2;
 
-        // Stereo Panner (tracking sweeping macro flight path)
+        // Stereo Panner (tracks sweeping flock passes across the stage)
         const panner = (typeof ctx.createStereoPanner === 'function') ? ctx.createStereoPanner() : null;
         if (panner) {
-            panner.pan.setValueAtTime(0.0, now);
-            panner.pan.linearRampToValueAtTime(-0.60 * pSign, now + 3.0);  // Phase 1: Sweep
-            panner.pan.linearRampToValueAtTime(0.65 * pSign, now + 7.5);   // Phase 2: Braid sweep
-            panner.pan.linearRampToValueAtTime(-0.45 * pSign, now + 10.5); // Phase 3: Wavefront drift
-            panner.pan.linearRampToValueAtTime(0.0, now + 13.0);           // Phase 4: Center landing
+            panner.pan.setValueAtTime(-0.55 * pSign, now);
+            panner.pan.linearRampToValueAtTime(0.65 * pSign, now + 3.2);
+            panner.pan.linearRampToValueAtTime(-0.60 * pSign * swirlSign, now + 6.5);
+            panner.pan.linearRampToValueAtTime(0.50 * pSign, now + 9.5);
+            panner.pan.linearRampToValueAtTime(0.0, now + 12.5);
             panner.connect(master);
         }
         const audioOut = panner || master;
 
-        // 1. Laminar Flow Airframe: smooth bandpass noise
-        const air = ctx.createBufferSource();
-        air.buffer = createNoiseBuffer(ctx);
-        air.loop = true;
+        // 1. Collective Wing-Beat & Airframe Rush (bandpass noise + rhythmic flutter LFO)
+        const wingRush = ctx.createBufferSource();
+        wingRush.buffer = createNoiseBuffer(ctx);
+        wingRush.loop = true;
 
-        const airFilt = ctx.createBiquadFilter();
-        airFilt.type = 'bandpass';
-        airFilt.frequency.setValueAtTime(180, now);
-        airFilt.frequency.linearRampToValueAtTime(680, now + 3.5);   // Silk lift
-        airFilt.frequency.linearRampToValueAtTime(540, now + 7.5);   // Braid cruise
-        airFilt.frequency.linearRampToValueAtTime(720, now + 9.5);   // Aurora surge
-        airFilt.frequency.linearRampToValueAtTime(160, now + 12.0);  // Settling descent
-        airFilt.frequency.exponentialRampToValueAtTime(60, now + totalMurDur);
-        airFilt.Q.value = 1.4;
+        const wingFilt = ctx.createBiquadFilter();
+        wingFilt.type = 'bandpass';
+        wingFilt.frequency.setValueAtTime(190, now);
+        wingFilt.frequency.linearRampToValueAtTime(480, now + 2.2);   // Take-off lift
+        wingFilt.frequency.linearRampToValueAtTime(620, now + 5.2);   // High-speed banking pass
+        wingFilt.frequency.linearRampToValueAtTime(420, now + 9.2);   // Cruise weave
+        wingFilt.frequency.linearRampToValueAtTime(220, now + 12.0);  // Roosting descent
+        wingFilt.frequency.exponentialRampToValueAtTime(75, now + totalMurDur);
+        wingFilt.Q.value = 1.25;
 
-        const airGain = ctx.createGain();
-        airGain.gain.setValueAtTime(0.0001, now);
-        airGain.gain.exponentialRampToValueAtTime(0.18, now + 3.0);
-        airGain.gain.linearRampToValueAtTime(0.16, now + 7.5);
-        airGain.gain.linearRampToValueAtTime(0.20, now + 9.5);       // Wave surge
-        airGain.gain.linearRampToValueAtTime(0.08, now + 12.0);
-        airGain.gain.exponentialRampToValueAtTime(0.0001, now + totalMurDur);
+        const wingGain = ctx.createGain();
+        wingGain.gain.setValueAtTime(0.0001, now);
+        wingGain.gain.exponentialRampToValueAtTime(0.22, now + 1.8);
+        wingGain.gain.linearRampToValueAtTime(0.30, now + 5.0);
+        wingGain.gain.linearRampToValueAtTime(0.24, now + 9.5);
+        wingGain.gain.linearRampToValueAtTime(0.10, now + 12.0);
+        wingGain.gain.exponentialRampToValueAtTime(0.0001, now + totalMurDur);
 
-        air.connect(airFilt);
-        airFilt.connect(airGain);
-        airGain.connect(audioOut);
-        air.start(now);
-        air.stop(now + totalMurDur + 0.1);
+        // Wing-flutter AM LFO (~7.5 -> 10.5 -> 5.0 Hz)
+        const wingLfo = ctx.createOscillator();
+        wingLfo.type = 'sine';
+        wingLfo.frequency.setValueAtTime(7.5, now);
+        wingLfo.frequency.linearRampToValueAtTime(10.5, now + 5.0);
+        wingLfo.frequency.linearRampToValueAtTime(5.0, now + 12.0);
 
-        // 2. 3-Voice Triadic Harmonic Chords — Distinct palette per choreography mode
-        const chordPalettes = [
-            [329.63, 415.30, 493.88], // Mode 0: E Major Triad (E4, G#4, B4)
-            [293.66, 369.99, 440.00], // Mode 1: D Major Triad (D4, F#4, A4)
-            [220.00, 277.18, 329.63], // Mode 2: A Major Triad (A3, C#4, E4)
-            [369.99, 440.00, 554.37], // Mode 3: F# Minor Triad (F#4, A4, C#5)
-            [261.63, 329.63, 392.00]  // Mode 4: C Major Triad (C4, E4, G4)
-        ];
-        const chordPitches = chordPalettes[modeIndex % chordPalettes.length];
-        const chordOscs = [];
-        const chordGains = [];
+        const wingLfoDepth = ctx.createGain();
+        wingLfoDepth.gain.setValueAtTime(0.05, now);
+        wingLfoDepth.gain.linearRampToValueAtTime(0.09, now + 5.0);
+        wingLfoDepth.gain.linearRampToValueAtTime(0.01, now + 12.0);
 
-        chordPitches.forEach((freq, idx) => {
-            const osc = ctx.createOscillator();
-            osc.type = 'sine';
-            osc.frequency.setValueAtTime(freq, now);
-            osc.frequency.linearRampToValueAtTime(freq * 1.05, now + 7.5);
-            osc.frequency.linearRampToValueAtTime(freq * 0.95, now + 11.5);
-            osc.frequency.exponentialRampToValueAtTime(freq * 0.5, now + totalMurDur);
+        wingLfo.connect(wingLfoDepth);
+        wingLfoDepth.connect(wingGain.gain);
 
-            const gain = ctx.createGain();
-            gain.gain.setValueAtTime(0.0001, now);
-            gain.gain.linearRampToValueAtTime(0.045, now + 2.5 + idx * 0.3);
-            gain.gain.linearRampToValueAtTime(0.065, now + 7.5);
-            gain.gain.linearRampToValueAtTime(0.035, now + 11.5);
-            gain.gain.exponentialRampToValueAtTime(0.0001, now + totalMurDur);
+        wingRush.connect(wingFilt);
+        wingFilt.connect(wingGain);
+        wingGain.connect(audioOut);
+        wingRush.start(now);
+        wingRush.stop(now + totalMurDur + 0.1);
+        wingLfo.start(now);
+        wingLfo.stop(now + totalMurDur + 0.1);
 
-            osc.connect(gain);
-            gain.connect(audioOut);
-            osc.start(now);
-            osc.stop(now + totalMurDur + 0.1);
+        // 2. High-Frequency Feather Whisper (crisp airy shimmer during turns)
+        const featherAir = ctx.createBufferSource();
+        featherAir.buffer = createNoiseBuffer(ctx);
+        featherAir.loop = true;
 
-            chordOscs.push(osc);
-            chordGains.push(gain);
+        const featherFilt = ctx.createBiquadFilter();
+        featherFilt.type = 'bandpass';
+        featherFilt.frequency.setValueAtTime(1350, now);
+        featherFilt.frequency.linearRampToValueAtTime(2200, now + 4.5);
+        featherFilt.frequency.linearRampToValueAtTime(1600, now + 9.5);
+        featherFilt.frequency.exponentialRampToValueAtTime(600, now + totalMurDur);
+        featherFilt.Q.value = 1.8;
+
+        const featherGain = ctx.createGain();
+        featherGain.gain.setValueAtTime(0.0001, now);
+        featherGain.gain.exponentialRampToValueAtTime(0.07, now + 2.0);
+        featherGain.gain.linearRampToValueAtTime(0.11, now + 5.0);
+        featherGain.gain.linearRampToValueAtTime(0.04, now + 11.5);
+        featherGain.gain.exponentialRampToValueAtTime(0.0001, now + totalMurDur);
+
+        featherAir.connect(featherFilt);
+        featherFilt.connect(featherGain);
+        featherGain.connect(audioOut);
+        featherAir.start(now);
+        featherAir.stop(now + totalMurDur + 0.1);
+
+        // 3. Falcon Dive Whooshes (synced to the two predator strike windows)
+        const diveNodes = [];
+        [strike1T, strike2T].forEach((strikeT) => {
+            const t0 = now + Math.max(0.2, strikeT - 0.15);
+            const diveDur = 0.75;
+            const diveSrc = ctx.createBufferSource();
+            diveSrc.buffer = createNoiseBuffer(ctx);
+            diveSrc.loop = true;
+
+            const diveFilt = ctx.createBiquadFilter();
+            diveFilt.type = 'bandpass';
+            diveFilt.frequency.setValueAtTime(1800, t0);
+            diveFilt.frequency.exponentialRampToValueAtTime(340, t0 + diveDur);
+            diveFilt.Q.value = 2.0;
+
+            const diveGain = ctx.createGain();
+            diveGain.gain.setValueAtTime(0.0001, t0);
+            diveGain.gain.exponentialRampToValueAtTime(0.24, t0 + 0.18);
+            diveGain.gain.exponentialRampToValueAtTime(0.0001, t0 + diveDur);
+
+            diveSrc.connect(diveFilt);
+            diveFilt.connect(diveGain);
+            diveGain.connect(audioOut);
+            diveSrc.start(t0);
+            diveSrc.stop(t0 + diveDur + 0.05);
+            diveNodes.push(diveSrc, diveFilt, diveGain);
         });
-
-        // 3. Ethereal Touchdown Shimmer Glissando (11.5s -> end)
-        const shimmer = ctx.createOscillator();
-        shimmer.type = 'triangle';
-        shimmer.frequency.setValueAtTime(chordPitches[0] * 3.0, now + 11.5);
-        shimmer.frequency.exponentialRampToValueAtTime(chordPitches[0], now + totalMurDur);
-
-        const shimmerGain = ctx.createGain();
-        shimmerGain.gain.setValueAtTime(0.0001, now + 11.5);
-        shimmerGain.gain.exponentialRampToValueAtTime(0.04, now + 11.9);
-        shimmerGain.gain.exponentialRampToValueAtTime(0.0001, now + totalMurDur);
-
-        shimmer.connect(shimmerGain);
-        shimmerGain.connect(audioOut);
-        shimmer.start(now + 11.5);
-        shimmer.stop(now + totalMurDur + 0.1);
 
         setTimeout(() => {
             try {
-                air.disconnect();
-                airFilt.disconnect();
-                airGain.disconnect();
-                chordOscs.forEach(o => o.disconnect());
-                chordGains.forEach(g => g.disconnect());
-                shimmer.disconnect();
-                shimmerGain.disconnect();
+                wingRush.disconnect();
+                wingFilt.disconnect();
+                wingGain.disconnect();
+                wingLfo.disconnect();
+                wingLfoDepth.disconnect();
+                featherAir.disconnect();
+                featherFilt.disconnect();
+                featherGain.disconnect();
+                diveNodes.forEach(n => n.disconnect());
                 if (panner) panner.disconnect();
                 master.disconnect();
             } catch (_) {}
