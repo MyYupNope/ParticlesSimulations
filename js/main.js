@@ -193,7 +193,7 @@ const CONFIG = {
     // Unique preset configurations for custom particle physics and Web Audio properties.
     // Pattern styles: 0 = uniform sphere (Explode), 1 = screen-space funnel
     // (Tornado), 2 = coherent wind gust (Breeze), 3 = crisp starburst rays (Kinetic),
-    // 4 = black hole trefoil torus knot (Torus), 5 = starling flock (Murmuration).
+    // 4 = poloidal vortex ring (Torus), 5 = starling flock (Murmuration).
     // Styles 0-4 run on the GPU shader path (with JS parity fallback); Style 5 runs
     // as a stateful spatial-grid Boids simulation on the Web Worker / CPU fallback.
     presets: {
@@ -259,15 +259,15 @@ const CONFIG = {
             soundType: 'sine'
         },
         TORUS: {
-            description: 'Magnetic fields ignite your message into a high-energy tokamak fusion plasma ring with helical currents and solar flares, cooling into crystalline letterforms.',
-            expansionDuration: 8.0,   // embers fire at plasma ignition
-            contractionDuration: 4.0,
+            description: 'Your message folds into a breathing poloidal vortex ring — particles roll inside-out through a luminous eye before crystallizing home.',
+            expansionDuration: 5.5,   // embers fire during peak vortex roll
+            contractionDuration: 2.2,
             explosionMaxDistMultiplier: 30.0,
-            motionStyle: 4, // 4-phase 16s Tokamak: Magnetic Pinch (0-2.8) -> Helical Plasma Surge (2.8-10.5) -> Quench (10.5-13.5) -> Re-crystallize (13.5-16)
+            motionStyle: 4, // 4-phase 14s Poloidal Vortex Ring: Iris Fold (0-2.6) -> Vortex Roll (2.6-9.2) -> Unfurl (9.2-11.8) -> Return (11.8-14.0)
             trailStrength: 0.8,
             emberBudget: 50,
-            soundPitch: 40,
-            soundDuration: 16.0,
+            soundPitch: 42,
+            soundDuration: 14.0,
             soundType: 'sine'
         },
         MURMURATION: {
@@ -658,98 +658,111 @@ vec3 evalExplosionGPU(vec3 home, vec3 rDir, float rSpeed, float maxDist, float e
     return home + rDir * (dist * rSpeed);
 }
 
-// Style 4: Magnetic Tokamak Fusion Reactor & Solar Plasma Donut — Magnetic pinch ignition,
-// 3-strand helical plasma current confinement (q=4.2 pitch), pulsating coronal solar flares,
-// 360° turntable precession, and cold fusion re-crystallization. Mirrors evaluateTorusParticle in physics-math.js.
+// Style 4: Poloidal Vortex Ring — Iris fold, continuous inside-out poloidal turnover,
+// Bernoulli throat speedup, coherent Kelvin waves, 360° turntable presentation, and
+// azimuth-staggered crystallization home. Mirrors evaluateTorusParticle in physics-math.js.
 vec3 evalTorusGPU(float i, vec3 home, float cd, float elapsed) {
-    float t1 = 2.8;
-    float t2 = 7.7;
-    float t3 = 3.0;
-    float t4 = 2.5;
+    float t1 = 2.6;
+    float t2 = 6.6;
+    float t3 = 2.6;
+    float t4 = 2.2;
 
     float p1h = mod(i * 37.119, 100.0) / 100.0;
     float p2h = mod(i * 61.19, 100.0) / 100.0;
     float p3h = mod(i * 83.11, 100.0) / 100.0;
     float p4h = mod(i * 53.17, 100.0) / 100.0;
 
-    float te = elapsed * cd;
-
     float scale = uKnotScale > 0.0 ? uKnotScale : 14.5;
-    float R0 = scale;
-    float r0 = scale * 0.35;
+    float R0 = scale * 0.92;
+    float rBase = scale * 0.44;
+    float rShell = rBase * (0.86 + 0.28 * sqrt(p3h));
 
-    float strandId = mod(i, 3.0);
-    float strandPhase = strandId * 2.094395;
+    float theta0 = p1h * 6.283185307179586;
+    float phi0 = p2h * 6.283185307179586;
+    float rHome = length(home.xy);
+    float normR = clamp(rHome / max(1.0, scale * 1.4), 0.0, 1.0);
 
-    float theta0 = p1h * 6.283185;
-    float phi0 = p2h * 6.283185 + strandPhase;
-
-    float omegaToroidal = 0.75 * cd;
-    float omegaPoloidal = 3.20 * cd;
-
-    float theta = theta0 + omegaToroidal * te;
-    float phi = phi0 + omegaPoloidal * te;
-
-    float flareEnv = sin(clamp((elapsed - t1) / t2, 0.0, 1.0) * 3.14159265);
-    float flarePulse = pow(abs(sin(3.5 * te + p3h * 6.28318)), 3.0);
-    float flareRadius = (3.5 + 4.5 * p4h) * flarePulse * flareEnv;
-    float flareZ = (2.2 * cos(2.8 * te + p1h * 6.28318)) * flareEnv;
-
-    float currentR = R0 + (r0 * (0.85 + 0.30 * sqrt(p3h)) + flareRadius) * cos(phi);
-    float localX = currentR * cos(theta);
-    float localY = currentR * sin(theta);
-    float localZ = (r0 * (0.85 + 0.30 * sqrt(p3h)) + flareRadius) * sin(phi) + flareZ;
-
-    float tiltX = 0.28 * sin(0.45 * te);
-    float tiltZ = 0.22 * cos(0.35 * te);
-    float cTx = cos(tiltX);
-    float sTx = sin(tiltX);
-    float cTz = cos(tiltZ);
-    float sTz = sin(tiltZ);
-
-    vec3 kp = vec3(
-        localX * cTz - localY * sTz,
-        (localX * sTz + localY * cTz) * cTx - localZ * sTx,
-        (localX * sTz + localY * cTz) * sTx + localZ * cTx
-    );
-
-    vec3 p;
+    float omegaPhi = 2.35 * cd;
+    float intPhi = 0.0;
     if (elapsed < t1) {
-        float p1 = elapsed / t1;
-        float e1 = p1 * p1 * p1 * (p1 * (p1 * 6.0 - 15.0) + 10.0);
-
-        float pinchEnv = sin(clamp(p1 * 2.5, 0.0, 1.0) * 3.14159265);
-        float pinchScale = 1.0 - 0.22 * pinchEnv;
-
-        vec3 hPinch = home * pinchScale;
-
-        float swirlAngle = 1.5 * cd * sin(3.14159265 * e1);
-        float cS = cos(swirlAngle), sS = sin(swirlAngle);
-        vec3 sPos = vec3(hPinch.x * cS - hPinch.z * sS, hPinch.y, hPinch.x * sS + hPinch.z * cS);
-
-        p = mix(sPos, kp, e1);
+        intPhi = omegaPhi * (0.40 * elapsed + 0.30 * (elapsed * elapsed / t1));
     } else if (elapsed < t1 + t2) {
-        p = kp;
+        float tau2 = elapsed - t1;
+        intPhi = omegaPhi * (0.70 * t1 + tau2);
     } else if (elapsed < t1 + t2 + t3) {
-        float p3 = (elapsed - (t1 + t2)) / t3;
-        float e3 = p3 * p3 * (3.0 - 2.0 * p3);
-        p = vec3(kp.x * (1.0 - 0.35 * e3), kp.y * (1.0 - 0.35 * e3), kp.z * (1.0 - 0.70 * e3));
+        float tau3 = elapsed - (t1 + t2);
+        intPhi = omegaPhi * (0.70 * t1 + t2 + tau3 - 0.325 * (tau3 * tau3 / t3));
     } else {
         float tau4 = elapsed - (t1 + t2 + t3);
-        float st = p2h * 0.25;
-        float q = clamp((tau4 - st) / (t4 - st), 0.0, 1.0);
-        float e4 = q * q * q * (q * (q * 6.0 - 15.0) + 10.0);
-        vec3 quenchPos = vec3(kp.x * 0.65, kp.y * 0.65, kp.z * 0.30);
-        p = mix(quenchPos, home, e4);
+        intPhi = omegaPhi * (0.70 * t1 + t2 + 0.675 * t3 + 0.35 * tau4);
     }
+
+    float phi = phi0 + intPhi;
+    float phiEff = phi - 0.24 * sin(phi);
+
+    float omegaTheta = 0.50 * cd;
+    float theta = theta0 + omegaTheta * elapsed;
+
+    float p1 = clamp(elapsed / t1, 0.0, 1.0);
+    float e1 = p1 * p1 * p1 * (p1 * (p1 * 6.0 - 15.0) + 10.0);
+
+    float u2 = clamp((elapsed - t1) / t2, 0.0, 1.0);
+    float kelvinEnv = sin(3.14159265 * u2);
+
+    float p3 = clamp((elapsed - (t1 + t2)) / t3, 0.0, 1.0);
+    float e3 = p3 * p3 * (3.0 - 2.0 * p3);
+
+    float breath = 1.0 + 0.08 * sin(2.1 * (elapsed - t1)) * kelvinEnv;
+    float R = R0 * breath * (1.0 + 0.16 * e3);
+    float rTube = rShell * (1.0 - 0.45 * e3);
+
+    float kelvinR = (0.11 * sin(3.0 * theta - 2.4 * elapsed)
+        + 0.08 * sin(2.0 * phiEff)
+        + 0.05 * cos(5.0 * theta + 3.2 * elapsed - phiEff)) * kelvinEnv;
+    float kelvinZ = 0.10 * cos(3.0 * theta - 2.2 * elapsed + 0.6) * kelvinEnv;
+
+    float rLocal = rTube * (1.0 + kelvinR);
+    float ringR = R + rLocal * cos(phiEff);
+    float localX = ringR * cos(theta);
+    float localY = ringR * sin(theta);
+    float localZ = rLocal * sin(phiEff) + scale * kelvinZ;
+
+    float tiltEnv = e1 * (1.0 - e3);
+    float tiltAngle = tiltEnv * (0.64 + 0.12 * sin(0.95 * elapsed));
+    float cT = cos(tiltAngle);
+    float sT = sin(tiltAngle);
 
     float yawU = clamp((elapsed - t1) / (t2 + t3), 0.0, 1.0);
     float yawS = yawU * yawU * yawU * (yawU * (yawU * 6.0 - 15.0) + 10.0);
-    float yawA = 6.28318530718 * yawS;
-    float cyw = cos(yawA);
-    float syw = sin(yawA);
-    p = vec3(cyw * p.x + syw * p.z, p.y, -syw * p.x + cyw * p.z);
-    return p;
+    float precessA = 6.283185307179586 * yawS;
+    float cP = cos(precessA);
+    float sP = sin(precessA);
+
+    float px = localX;
+    float py = localY * cT - localZ * sT;
+    float pz = localY * sT + localZ * cT;
+
+    vec3 tp = vec3(px * cP - py * sP, px * sP + py * cP, pz);
+
+    if (elapsed < t1) {
+        float swirlAngle = 0.85 * cd * sin(3.14159265 * e1);
+        float cS = cos(swirlAngle);
+        float sS = sin(swirlAngle);
+        vec3 sp = vec3(
+            home.x * cS - home.y * sS,
+            home.x * sS + home.y * cS,
+            home.z + 0.14 * scale * sin(3.14159265 * e1) * (0.5 - normR)
+        );
+        return mix(sp, tp, e1);
+    } else if (elapsed < t1 + t2 + t3) {
+        return tp;
+    } else {
+        float tau4 = elapsed - (t1 + t2 + t3);
+        float st4 = (0.5 + 0.5 * sin(theta0)) * 0.22;
+        float q = clamp((tau4 - st4) / (t4 - st4), 0.0, 1.0);
+        float e4 = q * q * q * (q * (q * 6.0 - 15.0) + 10.0);
+        return mix(tp, home, e4);
+    }
 }
 
 void main() {
@@ -843,10 +856,20 @@ void main() {
 
     // Depth cue: nearer particles (positive z depth) read slightly larger and
     // brighter, so the face-on sculpture still reads volumetric under the
-    // orthographic projection. Murmuration tracks live Z so 3D folds contrast cleanly.
+    // orthographic projection. Murmuration and Torus track live Z so 3D folds contrast cleanly.
+    float torusScale = uKnotScale > 0.0 ? uKnotScale : 14.5;
+    float torusDepthBlend = (uMotionStyle == 4 && uExplosionActive > 0.01 && uExplosionElapsed >= 0.0)
+        ? smoothstep(0.0, 1.2, uExplosionElapsed) * (1.0 - smoothstep(12.2, 14.0, uExplosionElapsed))
+        : 0.0;
+    float throatGlow = (uMotionStyle == 4 && torusDepthBlend > 0.0)
+        ? (1.0 - smoothstep(0.45 * torusScale, 1.05 * torusScale, length(livePos))) * torusDepthBlend
+        : 0.0;
+    vColor *= (1.0 + 0.22 * throatGlow);
+
+    float torusDepthCue = clamp(1.0 + 0.022 * livePos.z, 0.48, 1.42);
     float depthCue = (uMotionStyle == 5 && uExplosionActive > 0.01)
         ? clamp(1.0 + 0.025 * livePos.z, 0.45, 1.45)
-        : (1.0 + uDepthCue * homePosition.z);
+        : mix(1.0 + uDepthCue * homePosition.z, torusDepthCue, torusDepthBlend);
     vColor *= depthCue;
 
     vCoverage = sourceColor.a;
@@ -863,9 +886,8 @@ void main() {
 
     // Size attenuation - corrected for device pixel ratio.
     float effectiveSampleSize = mix(sampleSize, 1.0, uEmojiMode);
-    // Style 4 (torus knot): enlarge points so overlapping splats saturate the
-    // strand interior — kills the twin-stripe limb artifact of additive blending.
-    float stylePointSize = (uMotionStyle == 4) ? 1.3 : 1.0;
+    // Style 4 (poloidal vortex ring): gently enlarge points for silky fluid streamlines.
+    float stylePointSize = (uMotionStyle == 4) ? 1.12 : 1.0;
     gl_PointSize = uPointSize * uPixelRatio * uPointScale * depthCue * effectiveSampleSize * stylePointSize;
     gl_PointSize *= (1.0 + 0.5 * heat * uExplosionActive + 0.2 * uAudioHigh);
     gl_PointSize *= mix(1.0, 0.76 + 0.24 * funnelFade, uTornadoActive);
@@ -991,8 +1013,8 @@ const state = {
             return 7.5;
         }
         if (style === 4) {
-            // Trefoil torus knot: Collapse (0-3) -> Knot Flow (3-11.5) -> Reformation (11.5-16) = 16.0s
-            return 16.0;
+            // Poloidal Vortex Ring: Iris Fold (0-2.6) -> Vortex Roll (2.6-9.2) -> Unfurl (9.2-11.8) -> Return (11.8-14.0) = 14.0s
+            return 14.0;
         }
         if (style === 5) {
             // 4-Phase Murmuration: Take-off (2.0s) + Flight (7.0s) + Settle (3.0s) + Landing (2.0s) = 14.0s
@@ -2256,11 +2278,40 @@ function spawnEmbers() {
     const E = Math.min(render.emberCount, budget);
     const pos = render.particles.geometry.attributes.position.array;
     const home = physics.explosionOrigin || physics.posHome;
+    const posHome = physics.posHome || home;
     const n3 = pos.length;
+    const count = (n3 / 3) | 0;
+    const activeStyle = physics.activeStyle >= 0 ? physics.activeStyle : state.motionStyle;
+
+    // On GPU-driven Style 4 blasts, CPU `pos` remains at home, so evaluate the
+    // vortex ring kernel directly for a strided sample of particles.
+    if (state.gpuPhysics && activeStyle === 4 && physics.explosionStartTime >= 0 && posHome) {
+        const elapsed = render.clock.getElapsedTime() - physics.explosionStartTime;
+        const _res = { x: 0, y: 0, z: 0 };
+        const step = Math.max(1, Math.floor(count / Math.max(1, E)));
+        for (let i = 0; i < E; i++) {
+            const src = (i * step) % count;
+            const s3 = src * 3;
+            const cd = (physics.randomSpeed ? physics.randomSpeed[src] : 1.0) * 0.35 + 0.85;
+            evaluateTorusParticle(src, posHome[s3], posHome[s3 + 1], posHome[s3 + 2], cd, elapsed, state.pattern, _res);
+
+            render.emberData[i * 3]     = _res.x;
+            render.emberData[i * 3 + 1] = _res.y;
+            render.emberData[i * 3 + 2] = _res.z;
+
+            const olen = Math.hypot(_res.x, _res.y, _res.z) || 1;
+            const push = 3 + Math.random() * 11;
+            render.emberVel[i * 3]     = (_res.x / olen) * push + (Math.random() - 0.5) * 4;
+            render.emberVel[i * 3 + 1] = (_res.y / olen) * push + (Math.random() - 0.5) * 4;
+            render.emberVel[i * 3 + 2] = (_res.z / olen) * push * 0.6 + (Math.random() - 0.5) * 3;
+            render.emberLife[i] = 0.35 + Math.random() * 0.45;
+        }
+        return;
+    }
 
     // Choose source particles on the outer shell of the explosion (displaced from home).
     const candidates = [];
-    for (let i = 0; i < n3 / 3; i++) {
+    for (let i = 0; i < count; i++) {
         const i3 = i * 3;
         const dx = pos[i3] - home[i3];
         const dy = pos[i3 + 1] - home[i3 + 1];
@@ -2681,6 +2732,15 @@ function triggerExplosion(force = false) {
     state.activeContractionDuration = state.contractionDuration || 4.0;
 
     const estimatedRecovery = state.activeContractionDuration;
+
+    if (render.camera) {
+        const cam = render.camera;
+        const viewH = cam.top - cam.bottom;
+        const viewW = cam.right - cam.left;
+        const knotScale = Math.max(1.0, Math.min(viewW, viewH)) * 0.205;
+        uniforms.uKnotScale.value = knotScale;
+        state.pattern.knotScale = knotScale;
+    }
 
     if (state.gpuPhysics && state.motionStyle !== 5) {
         randomizeExplosionVectors();
@@ -4150,6 +4210,17 @@ function animate() {
     uniforms.uMotionStyle.value = (activeStyle >= 0) ? activeStyle : 0;
     uniforms.uExplosionElapsed.value = (physics.explosionStartTime >= 0) ? elapsed : -1.0;
 
+    // Torus auto-calibration: scale the ring from the live camera frustum so GPU,
+    // Web Worker, CPU fallback, and snapshot() stay in exact parity.
+    if (render.camera) {
+        const cam = render.camera;
+        const viewH = cam.top - cam.bottom;
+        const viewW = cam.right - cam.left;
+        const knotScale = Math.max(1.0, Math.min(viewW, viewH)) * 0.205;
+        uniforms.uKnotScale.value = knotScale;
+        state.pattern.knotScale = knotScale;
+    }
+
     // GPU-Native Kinematics vs Worker/CPU Path (Styles 0-4 run on GPU shader;
     // Style 5 runs as a stateful spatial-grid Boids simulation on Worker/CPU).
     const useGpuForBlast = state.gpuPhysics && activeStyle !== 5 && isExploding;
@@ -4171,16 +4242,6 @@ function animate() {
         uniforms.uBreezeBlowDir.value = (activeBreezeConfig && activeBreezeConfig.blowDir) || 1.0;
         uniforms.uBreezeIntensity.value = (activeBreezeConfig && activeBreezeConfig.intensity) || 1.0;
         uniforms.uBreezeSwirl.value = (activeBreezeConfig && activeBreezeConfig.swirl != null) ? activeBreezeConfig.swirl : 0.0;
-        // Torus knot auto-calibration: scale the trefoil from the live
-        // camera frustum so it stays centered and covers over half the stage.
-        {
-            const cam = render.camera;
-            const viewH = cam.top - cam.bottom;
-            const viewW = cam.right - cam.left;
-            const knotScale = Math.max(1.0, Math.min(viewW, viewH)) * 0.205;
-            uniforms.uKnotScale.value = knotScale;
-            state.pattern.knotScale = knotScale;   // CPU fallback / snapshot parity
-        }
     } else {
         uniforms.uGpuPhysics.value = 0.0;
 
@@ -4218,6 +4279,7 @@ function animate() {
                         driftDuration: (activeStyle === 0 || activeStyle === 3 || activeStyle === -1) ? 3.0 : 0.0,
                         contractionDuration: activeContrDuration,
                         explosionMaxDistMultiplier: activeMaxDistMult,
+                        knotScale: state.pattern.knotScale,
                         breeze: activeBreezeConfig,
                         sourceGeneration: physics.sourceGeneration,
                         motionToken: physics.motionToken

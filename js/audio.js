@@ -317,132 +317,132 @@ export function playExplosionSound(stateParam, estimatedRecovery) {
     }
 
     if (motionStyle === 4) {
-        // -- Magnetic Tokamak Fusion Reactor & Solar Plasma Donut Synthesizer (~16s) --
-        // Magnetic Pinch & Ignition -> Helical Plasma Containment Surge -> Magnetic Quench & Cold Fusion Crystallization
-        const totalSingDur = 16.0;
+        // -- Poloidal Vortex Ring Synthesizer (~14.0s) --
+        // Iris Fold (0-2.6s) -> Poloidal Vortex Roll & Breathing Kelvin Waves (2.6-9.2s) ->
+        // Unfurl (9.2-11.8s) -> Crystalline Resolve Home (11.8-14.0s)
+        const totalVortexDur = 14.0;
 
-        // 1. Magnetic Containment Sub-Bass Hum (Tokamak Toroidal Field)
+        // 1. Deep Fluid Vortex Hum + Poloidal Breathing AM LFO (1.05Hz)
         const subHum = ctx.createOscillator();
         subHum.type = 'sine';
-        subHum.frequency.setValueAtTime(55, now);
-        subHum.frequency.exponentialRampToValueAtTime(36, now + 1.2);   // Magnetic pinch drop
-        subHum.frequency.exponentialRampToValueAtTime(68, now + 2.8);   // Core ignition surge
-        subHum.frequency.linearRampToValueAtTime(62, now + 10.5);       // Stable helical containment
-        subHum.frequency.exponentialRampToValueAtTime(28, now + totalSingDur);
+        subHum.frequency.setValueAtTime(42, now);
+        subHum.frequency.exponentialRampToValueAtTime(64, now + 2.6);   // Iris fold into vortex
+        subHum.frequency.linearRampToValueAtTime(54, now + 9.2);        // Steady poloidal roll
+        subHum.frequency.exponentialRampToValueAtTime(44, now + 11.8);  // Unfurl relaxation
+        subHum.frequency.exponentialRampToValueAtTime(30, now + totalVortexDur);
 
         const subGain = ctx.createGain();
         subGain.gain.setValueAtTime(0.0001, now);
-        subGain.gain.exponentialRampToValueAtTime(0.32, now + 2.8);     // Ignition peak
-        subGain.gain.linearRampToValueAtTime(0.24, now + 10.5);
-        subGain.gain.exponentialRampToValueAtTime(0.0001, now + totalSingDur);
+        subGain.gain.exponentialRampToValueAtTime(0.28, now + 2.6);
+        subGain.gain.linearRampToValueAtTime(0.24, now + 9.2);
+        subGain.gain.linearRampToValueAtTime(0.12, now + 11.8);
+        subGain.gain.exponentialRampToValueAtTime(0.0001, now + totalVortexDur);
 
-        // Poloidal coil AM modulation (3.2Hz helical frequency)
-        const coilLfo = ctx.createOscillator();
-        coilLfo.type = 'sine';
-        coilLfo.frequency.value = 3.2;
-        const coilDepth = ctx.createGain();
-        coilDepth.gain.setValueAtTime(0.06, now + 2.8);
-        coilDepth.gain.linearRampToValueAtTime(0.0, now + 10.5);
-        coilLfo.connect(coilDepth);
-        coilDepth.connect(subGain.gain);
+        const breathLfo = ctx.createOscillator();
+        breathLfo.type = 'sine';
+        breathLfo.frequency.value = 1.05;
+        const breathDepth = ctx.createGain();
+        breathDepth.gain.setValueAtTime(0.0001, now);
+        breathDepth.gain.linearRampToValueAtTime(0.06, now + 2.6);
+        breathDepth.gain.linearRampToValueAtTime(0.05, now + 9.2);
+        breathDepth.gain.linearRampToValueAtTime(0.0, now + 11.8);
+        breathLfo.connect(breathDepth);
+        breathDepth.connect(subGain.gain);
 
         subHum.connect(subGain);
         subGain.connect(master);
         subHum.start(now);
-        subHum.stop(now + totalSingDur + 0.1);
-        coilLfo.start(now);
-        coilLfo.stop(now + totalSingDur + 0.1);
+        subHum.stop(now + totalVortexDur + 0.1);
+        breathLfo.start(now);
+        breathLfo.stop(now + totalVortexDur + 0.1);
 
-        // 2. High-Energy Plasma Surge Roar (Sweeping Bandpass Filtered Noise)
-        const plasmaNoise = ctx.createBufferSource();
-        plasmaNoise.buffer = createNoiseBuffer(ctx);
-        plasmaNoise.loop = true;
+        // 2. Low Resonant Vortex Body Airflow (Sweeping Bandpass Noise)
+        const bodyNoise = ctx.createBufferSource();
+        bodyNoise.buffer = createNoiseBuffer(ctx);
+        bodyNoise.loop = true;
 
-        const plasmaFilter = ctx.createBiquadFilter();
-        plasmaFilter.type = 'bandpass';
-        plasmaFilter.frequency.setValueAtTime(110, now);
-        plasmaFilter.frequency.exponentialRampToValueAtTime(680, now + 2.8);   // Magnetic ignition rush
-        plasmaFilter.frequency.linearRampToValueAtTime(840, now + 6.5);        // Peak thermal surge
-        plasmaFilter.frequency.linearRampToValueAtTime(520, now + 10.5);       // Confinement stability
-        plasmaFilter.frequency.exponentialRampToValueAtTime(90, now + totalSingDur); // Magnetic quench
-        plasmaFilter.Q.value = 2.2;
+        const bodyFilter = ctx.createBiquadFilter();
+        bodyFilter.type = 'bandpass';
+        bodyFilter.frequency.setValueAtTime(110, now);
+        bodyFilter.frequency.exponentialRampToValueAtTime(340, now + 2.6);
+        bodyFilter.frequency.linearRampToValueAtTime(420, now + 6.0);
+        bodyFilter.frequency.linearRampToValueAtTime(280, now + 9.2);
+        bodyFilter.frequency.exponentialRampToValueAtTime(95, now + totalVortexDur);
+        bodyFilter.Q.value = 1.8;
 
-        const plasmaGain = ctx.createGain();
-        plasmaGain.gain.setValueAtTime(0.0001, now);
-        plasmaGain.gain.exponentialRampToValueAtTime(0.28, now + 2.8);
-        plasmaGain.gain.linearRampToValueAtTime(0.22, now + 10.5);
-        plasmaGain.gain.exponentialRampToValueAtTime(0.0001, now + totalSingDur);
+        const bodyGain = ctx.createGain();
+        bodyGain.gain.setValueAtTime(0.0001, now);
+        bodyGain.gain.exponentialRampToValueAtTime(0.24, now + 2.6);
+        bodyGain.gain.linearRampToValueAtTime(0.26, now + 6.2);
+        bodyGain.gain.linearRampToValueAtTime(0.16, now + 9.2);
+        bodyGain.gain.exponentialRampToValueAtTime(0.0001, now + totalVortexDur);
 
-        // 360° Turntable sweeping AM pulse (0.75Hz)
-        const rotLfo = ctx.createOscillator();
-        rotLfo.type = 'sine';
-        rotLfo.frequency.value = 0.75;
-        const rotDepth = ctx.createGain();
-        rotDepth.gain.setValueAtTime(0.05, now + 2.8);
-        rotDepth.gain.linearRampToValueAtTime(0.0, now + 10.5);
-        rotLfo.connect(rotDepth);
-        rotDepth.connect(plasmaGain.gain);
+        bodyNoise.connect(bodyFilter);
+        bodyFilter.connect(bodyGain);
+        bodyGain.connect(master);
+        bodyNoise.start(now);
+        bodyNoise.stop(now + totalVortexDur + 0.1);
 
-        plasmaNoise.connect(plasmaFilter);
-        plasmaFilter.connect(plasmaGain);
-        plasmaGain.connect(master);
-        plasmaNoise.start(now);
-        plasmaNoise.stop(now + totalSingDur + 0.1);
-        rotLfo.start(now);
-        rotLfo.stop(now + totalSingDur + 0.1);
+        // 3. Airy Rim & Throat Whisper (High Bandpass Shimmer)
+        const rimNoise = ctx.createBufferSource();
+        rimNoise.buffer = createNoiseBuffer(ctx);
+        rimNoise.loop = true;
 
-        // 3. Ignition Core Blast Thump (at t = 2.8s)
-        const ignT = now + 2.8;
-        const thump = ctx.createOscillator();
-        thump.type = 'sine';
-        thump.frequency.setValueAtTime(115, ignT);
-        thump.frequency.exponentialRampToValueAtTime(38, ignT + 0.45);
+        const rimFilter = ctx.createBiquadFilter();
+        rimFilter.type = 'bandpass';
+        rimFilter.frequency.setValueAtTime(750, now);
+        rimFilter.frequency.exponentialRampToValueAtTime(1350, now + 5.8);
+        rimFilter.frequency.linearRampToValueAtTime(980, now + 9.2);
+        rimFilter.frequency.exponentialRampToValueAtTime(420, now + totalVortexDur);
+        rimFilter.Q.value = 2.4;
 
-        const thumpGain = ctx.createGain();
-        thumpGain.gain.setValueAtTime(0.0001, ignT);
-        thumpGain.gain.exponentialRampToValueAtTime(0.32, ignT + 0.03);
-        thumpGain.gain.exponentialRampToValueAtTime(0.0001, ignT + 0.55);
+        const rimGain = ctx.createGain();
+        rimGain.gain.setValueAtTime(0.0001, now);
+        rimGain.gain.exponentialRampToValueAtTime(0.09, now + 2.6);
+        rimGain.gain.linearRampToValueAtTime(0.13, now + 6.0);
+        rimGain.gain.linearRampToValueAtTime(0.06, now + 10.5);
+        rimGain.gain.exponentialRampToValueAtTime(0.0001, now + totalVortexDur);
 
-        thump.connect(thumpGain);
-        thumpGain.connect(master);
-        thump.start(ignT);
-        thump.stop(ignT + 0.6);
+        rimNoise.connect(rimFilter);
+        rimFilter.connect(rimGain);
+        rimGain.connect(master);
+        rimNoise.start(now);
+        rimNoise.stop(now + totalVortexDur + 0.1);
 
-        // 4. Cold Fusion Re-crystallization Chime (13.5s -> 16.0s: E5 -> B4 crystal bell)
-        const chimeT = now + 13.5;
+        // 4. Glassy Harmonic Resolve Chord (11.8s -> 14.0s: D5 -> A4)
+        const chimeT = now + 11.8;
         const chime = ctx.createOscillator();
         chime.type = 'triangle';
-        chime.frequency.setValueAtTime(659.25, chimeT); // E5
-        chime.frequency.exponentialRampToValueAtTime(493.88, chimeT + 1.2); // B4
+        chime.frequency.setValueAtTime(587.33, chimeT); // D5
+        chime.frequency.exponentialRampToValueAtTime(440.0, chimeT + 1.5); // A4
 
         const chimeGain = ctx.createGain();
         chimeGain.gain.setValueAtTime(0.0001, chimeT);
-        chimeGain.gain.exponentialRampToValueAtTime(0.12, chimeT + 0.06);
-        chimeGain.gain.exponentialRampToValueAtTime(0.0001, now + totalSingDur);
+        chimeGain.gain.exponentialRampToValueAtTime(0.10, chimeT + 0.08);
+        chimeGain.gain.exponentialRampToValueAtTime(0.0001, now + totalVortexDur);
 
         chime.connect(chimeGain);
         chimeGain.connect(master);
         chime.start(chimeT);
-        chime.stop(now + totalSingDur + 0.1);
+        chime.stop(now + totalVortexDur + 0.1);
 
         setTimeout(() => {
             try {
                 subHum.disconnect();
                 subGain.disconnect();
-                coilLfo.disconnect();
-                coilDepth.disconnect();
-                plasmaNoise.disconnect();
-                plasmaFilter.disconnect();
-                plasmaGain.disconnect();
-                rotLfo.disconnect();
-                rotDepth.disconnect();
-                thump.disconnect();
-                thumpGain.disconnect();
+                breathLfo.disconnect();
+                breathDepth.disconnect();
+                bodyNoise.disconnect();
+                bodyFilter.disconnect();
+                bodyGain.disconnect();
+                rimNoise.disconnect();
+                rimFilter.disconnect();
+                rimGain.disconnect();
                 chime.disconnect();
                 chimeGain.disconnect();
                 master.disconnect();
             } catch (_) {}
-        }, (totalSingDur + 0.2) * 1000);
+        }, (totalVortexDur + 0.2) * 1000);
         return;
     }
 

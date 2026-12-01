@@ -329,137 +329,142 @@ export function evaluateKineticParticle(i, hx, hy, hz, cd, elapsed, kineticConfi
 }
 
 // ---------------------------------------------
-// Style 4: TORUS — black hole trefoil knot
+// Style 4: TORUS — Poloidal Vortex Ring
 // ---------------------------------------------
 // Timeline (must match CONFIG.presets.TORUS, totalExplosionDuration, and audio):
-//   Collapse    0.0 ->  3.0s  vortex suck-in: home spirals onto the knot
-//   Knot Flow   3.0 -> 11.5s  particles stream along a breathing trefoil
-//                             (2,3) torus knot — flowing core, swirling tube,
-//                             precessing frame
-//   Reformation 11.5 -> 16.0s release swirl, spiral rain back home
-// All per-particle variation derives from index hashes, so the function stays
-// stateless and identical on the GPU shader, Web Worker, and CPU fallback.
+//   Phase 1 Iris Fold   0.0 ->  2.6s  message folds radially into a rolling vortex ring
+//   Phase 2 Vortex Roll 2.6 ->  9.2s  continuous inside-out poloidal turnover,
+//                                     Bernoulli throat speedup, breathing Kelvin waves
+//   Phase 3 Unfurl      9.2 -> 11.8s  ring widens, flattens tube, levels to face camera
+//   Phase 4 Return     11.8 -> 14.0s  azimuth-staggered quintic crystallization home
+// All per-particle variation derives from home coordinates & index hashes, so the
+// function stays stateless and identical on the GPU shader, Web Worker, and CPU.
 
 export function evaluateTorusParticle(i, hx, hy, hz, cd, elapsed, cfg, out) {
-    const t1 = 2.8;   // Phase 1: Magnetic Pinch & Core Ignition (0.0 -> 2.8s)
-    const t2 = 7.7;   // Phase 2: Helical Plasma Confinement & Flare Surge (2.8 -> 10.5s)
-    const t3 = 3.0;   // Phase 3: Magnetic Cooldown & Laminar Quench (10.5 -> 13.5s)
-    const t4 = 2.5;   // Phase 4: Cold Fusion Re-crystallization (13.5 -> 16.0s)
+    const t1 = 2.6;
+    const t2 = 6.6;
+    const t3 = 2.6;
+    const t4 = 2.2;
 
     const p1h = ((i * 37.119) % 100.0) / 100.0;
     const p2h = ((i * 61.19) % 100.0) / 100.0;
     const p3h = ((i * 83.11) % 100.0) / 100.0;
     const p4h = ((i * 53.17) % 100.0) / 100.0;
 
-    const te = elapsed * cd;
-
-    // Torus Major & Minor Dimensions
+    // Torus Major & Minor Dimensions (auto-calibrated from camera frustum)
     const scale = (cfg && cfg.knotScale > 0) ? cfg.knotScale : 14.5;
-    const R0 = scale;             // Major radius of the plasma ring (~14.5u)
-    const r0 = scale * 0.35;       // Minor tube radius (~5.1u)
+    const R0 = scale * 0.92;
+    const rBase = scale * 0.44;
+    const rShell = rBase * (0.86 + 0.28 * Math.sqrt(p3h));
 
-    // 3-strand helical coil distribution
-    const strandId = i % 3.0;
-    const strandPhase = strandId * 2.094395; // 2*PI/3
+    // Uniform toroidal & poloidal distribution (eliminates aspect-ratio clumping/hotspots)
+    const theta0 = p1h * 6.283185307179586;
+    const phi0 = p2h * 6.283185307179586;
+    const rHome = Math.sqrt(hx * hx + hy * hy);
+    const normR = Math.max(0.0, Math.min(1.0, rHome / Math.max(1.0, scale * 1.4)));
 
-    // Toroidal angle (around main ring) and Poloidal angle (around tube core)
-    const theta0 = p1h * 6.283185;
-    const phi0 = p2h * 6.283185 + strandPhase;
-
-    // Confinement angular velocities (safety factor q = 4.0 helical pitch)
-    const omegaToroidal = 0.75 * cd;
-    const omegaPoloidal = 3.20 * cd;
-
-    const theta = theta0 + omegaToroidal * te;
-    const phi = phi0 + omegaPoloidal * te;
-
-    // Pulsating coronal flares and magnetic turbulence
-    const flareEnv = Math.sin(Math.min(Math.PI, Math.max(0.0, (elapsed - t1) / t2) * Math.PI));
-    const flarePulse = Math.pow(Math.abs(Math.sin(3.5 * te + p3h * 6.28318)), 3.0);
-    const flareRadius = (3.5 + 4.5 * p4h) * flarePulse * flareEnv;
-    const flareZ = (2.2 * Math.cos(2.8 * te + p1h * 6.28318)) * flareEnv;
-
-    const currentR = R0 + (r0 * (0.85 + 0.30 * Math.sqrt(p3h)) + flareRadius) * Math.cos(phi);
-    const localX = currentR * Math.cos(theta);
-    const localY = currentR * Math.sin(theta);
-    const localZ = (r0 * (0.85 + 0.30 * Math.sqrt(p3h)) + flareRadius) * Math.sin(phi) + flareZ;
-
-    // 3D Precession and gimbal nutation
-    const tiltX = 0.28 * Math.sin(0.45 * te);
-    const tiltZ = 0.22 * Math.cos(0.35 * te);
-    const cTx = Math.cos(tiltX), sTx = Math.sin(tiltX);
-    const cTz = Math.cos(tiltZ), sTz = Math.sin(tiltZ);
-
-    // Rotate into world plasma orientation
-    const kx = localX * cTz - localY * sTz;
-    const ky = (localX * sTz + localY * cTz) * cTx - localZ * sTx;
-    const kz = (localX * sTz + localY * cTz) * sTx + localZ * cTx;
-
-    let Px, Py, Pz;
-
+    // Continuous C1 poloidal angular integral (never stalls; accelerates through Phase 2)
+    const omegaPhi = 2.35 * cd;
+    let intPhi;
     if (elapsed < t1) {
-        // Phase 1: Magnetic Pinch & Core Ignition (0.0 -> 2.8s)
-        const p1 = elapsed / t1;
-        const e1 = p1 * p1 * p1 * (p1 * (p1 * 6.0 - 15.0) + 10.0);
-
-        // Subtle magnetic pinch compression during the first 40% of Phase 1
-        const pinchEnv = Math.sin(Math.min(Math.PI, p1 * 2.5 * Math.PI));
-        const pinchScale = 1.0 - 0.22 * pinchEnv;
-
-        const hxPinch = hx * pinchScale;
-        const hyPinch = hy * pinchScale;
-        const hzPinch = hz * pinchScale;
-
-        // Spiral transition onto the plasma torus
-        const swirlAngle = 1.5 * cd * Math.sin(Math.PI * e1);
-        const cS = Math.cos(swirlAngle), sS = Math.sin(swirlAngle);
-        const sx = hxPinch * cS - hzPinch * sS;
-        const sz = hxPinch * sS + hzPinch * cS;
-
-        Px = sx + (kx - sx) * e1;
-        Py = hyPinch + (ky - hyPinch) * e1;
-        Pz = sz + (kz - sz) * e1;
+        intPhi = omegaPhi * (0.40 * elapsed + 0.30 * (elapsed * elapsed / t1));
     } else if (elapsed < t1 + t2) {
-        // Phase 2: Helical Plasma Confinement & Flare Surge (2.8 -> 10.5s)
-        Px = kx;
-        Py = ky;
-        Pz = kz;
+        const tau2 = elapsed - t1;
+        intPhi = omegaPhi * (0.70 * t1 + tau2);
     } else if (elapsed < t1 + t2 + t3) {
-        // Phase 3: Magnetic Cooldown & Laminar Quench (10.5 -> 13.5s)
-        const p3 = (elapsed - (t1 + t2)) / t3;
-        const e3 = p3 * p3 * (3.0 - 2.0 * p3);
-
-        // Relax flares and orient toward home grid
-        const quenchKx = kx * (1.0 - 0.35 * e3);
-        const quenchKy = ky * (1.0 - 0.35 * e3);
-        const quenchKz = kz * (1.0 - 0.70 * e3);
-
-        Px = quenchKx;
-        Py = quenchKy;
-        Pz = quenchKz;
+        const tau3 = elapsed - (t1 + t2);
+        intPhi = omegaPhi * (0.70 * t1 + t2 + tau3 - 0.325 * (tau3 * tau3 / t3));
     } else {
-        // Phase 4: Cold Fusion Re-crystallization (13.5 -> 16.0s)
         const tau4 = elapsed - (t1 + t2 + t3);
-        const st = p2h * 0.25;
-        let q = Math.max(0.0, Math.min(1.0, (tau4 - st) / (t4 - st)));
-        const e4 = q * q * q * (q * (q * 6.0 - 15.0) + 10.0);
-
-        // Smooth landing onto home text
-        Px = kx * (1.0 - 0.35) * (1.0 - e4) + hx * e4;
-        Py = ky * (1.0 - 0.35) * (1.0 - e4) + hy * e4;
-        Pz = kz * (1.0 - 0.70) * (1.0 - e4) + hz * e4;
+        intPhi = omegaPhi * (0.70 * t1 + t2 + 0.675 * t3 + 0.35 * tau4);
     }
 
-    // 360-degree turntable camera yaw during active plasma burn (Phase 2)
+    const phi = phi0 + intPhi;
+    // Bernoulli throat speedup: slower at outer rim (cos=+1), faster through inner eye (cos=-1)
+    const phiEff = phi - 0.24 * Math.sin(phi);
+
+    // Smooth azimuthal swirl around the ring
+    const omegaTheta = 0.50 * cd;
+    const theta = theta0 + omegaTheta * elapsed;
+
+    // Global coherent phase envelopes (shared by all particles so the ring never tears)
+    const p1 = Math.max(0.0, Math.min(1.0, elapsed / t1));
+    const e1 = p1 * p1 * p1 * (p1 * (p1 * 6.0 - 15.0) + 10.0);
+
+    const u2 = Math.max(0.0, Math.min(1.0, (elapsed - t1) / t2));
+    const kelvinEnv = Math.sin(3.14159265 * u2);
+
+    const p3 = Math.max(0.0, Math.min(1.0, (elapsed - (t1 + t2)) / t3));
+    const e3 = p3 * p3 * (3.0 - 2.0 * p3);
+
+    // Breathing major/minor radii + unfurl widening in Phase 3
+    const breath = 1.0 + 0.08 * Math.sin(2.1 * (elapsed - t1)) * kelvinEnv;
+    const R = R0 * breath * (1.0 + 0.16 * e3);
+    const rTube = rShell * (1.0 - 0.45 * e3);
+
+    // Coherent traveling Kelvin-wave modes (m=3, m=5) + poloidal roll rib
+    const kelvinR = (0.11 * Math.sin(3.0 * theta - 2.4 * elapsed)
+        + 0.08 * Math.sin(2.0 * phiEff)
+        + 0.05 * Math.cos(5.0 * theta + 3.2 * elapsed - phiEff)) * kelvinEnv;
+    const kelvinZ = 0.10 * Math.cos(3.0 * theta - 2.2 * elapsed + 0.6) * kelvinEnv;
+
+    const rLocal = rTube * (1.0 + kelvinR);
+    const ringR = R + rLocal * Math.cos(phiEff);
+    const localX = ringR * Math.cos(theta);
+    const localY = ringR * Math.sin(theta);
+    const localZ = rLocal * Math.sin(phiEff) + scale * kelvinZ;
+
+    // Coherent 3D gimbal precession: tilts ~38 deg so the open vortex eye stays visible
+    // throughout the entire 360-degree precession without ever flipping edge-on.
+    const tiltEnv = e1 * (1.0 - e3);
+    const tiltAngle = tiltEnv * (0.64 + 0.12 * Math.sin(0.95 * elapsed));
+    const cT = Math.cos(tiltAngle), sT = Math.sin(tiltAngle);
+
     const yawU = Math.max(0.0, Math.min(1.0, (elapsed - t1) / (t2 + t3)));
     const yawS = yawU * yawU * yawU * (yawU * (yawU * 6.0 - 15.0) + 10.0);
-    const yawA = 6.283185307179586 * yawS;
-    const cyw = Math.cos(yawA), syw = Math.sin(yawA);
-    const finalX = cyw * Px + syw * Pz;
-    const finalZ = -syw * Px + cyw * Pz;
+    const precessA = 6.283185307179586 * yawS;
+    const cP = Math.cos(precessA), sP = Math.sin(precessA);
 
-    if (out) { out.x = finalX; out.y = Py; out.z = finalZ; return out; }
-    return { x: finalX, y: Py, z: finalZ };
+    // Tilt around X, then precess tilted normal 360 deg around Z
+    const px = localX;
+    const py = localY * cT - localZ * sT;
+    const pz = localY * sT + localZ * cT;
+
+    const tx = px * cP - py * sP;
+    const ty = px * sP + py * cP;
+    const tz = pz;
+
+    let finalX, finalY, finalZ;
+    if (elapsed < t1) {
+        // Phase 1: Radial iris fold onto the vortex ring
+        const swirlAngle = 0.85 * cd * Math.sin(3.14159265 * e1);
+        const cS = Math.cos(swirlAngle), sS = Math.sin(swirlAngle);
+        const sx = hx * cS - hy * sS;
+        const sy = hx * sS + hy * cS;
+        const sz = hz + 0.14 * scale * Math.sin(3.14159265 * e1) * (0.5 - normR);
+
+        finalX = sx + (tx - sx) * e1;
+        finalY = sy + (ty - sy) * e1;
+        finalZ = sz + (tz - sz) * e1;
+    } else if (elapsed < t1 + t2 + t3) {
+        // Phases 2 & 3: Active vortex roll & unfurl
+        finalX = tx;
+        finalY = ty;
+        finalZ = tz;
+    } else {
+        // Phase 4: Azimuth-staggered quintic crystallization back home
+        const tau4 = elapsed - (t1 + t2 + t3);
+        const st4 = (0.5 + 0.5 * Math.sin(theta0)) * 0.22;
+        const q = Math.max(0.0, Math.min(1.0, (tau4 - st4) / (t4 - st4)));
+        const e4 = q * q * q * (q * (q * 6.0 - 15.0) + 10.0);
+
+        finalX = tx + (hx - tx) * e4;
+        finalY = ty + (hy - ty) * e4;
+        finalZ = tz + (hz - tz) * e4;
+    }
+
+    if (out) { out.x = finalX; out.y = finalY; out.z = finalZ; return out; }
+    return { x: finalX, y: finalY, z: finalZ };
 }
 
 // ---------------------------------------------

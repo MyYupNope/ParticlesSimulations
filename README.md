@@ -32,7 +32,7 @@ The project is a **vanilla JS/HTML** app (no component framework) built around a
   - **🌪️ Tornado**: Procedural 4-phase swirling vortex funnel with dynamic spin velocity, crown flare, and column meander.
   - **💨 Breeze**: Boundary-layer fluid dynamics with Kelvin-Helmholtz rolling vortices, randomized left/right wind direction, and variable gust intensities.
   - **⚡ Kinetic**: Continuous 3D trochoidal ocean surf wave sweeping across the sculpture.
-  - **⭕ Torus**: Magnetic Tokamak Fusion Reactor & Solar Plasma Donut — magnetic pinch compression, 3-strand helical coil confinement ($q = 4.2$), pulsating coronal solar flares with Lorentz loops, 360° turntable yaw rotation, and cold fusion re-crystallization landing.
+  - **⭕ Torus**: 4-phase 14s Poloidal Vortex Ring — iris fold into a sculptural tilted ring, continuous inside-out poloidal turnover with Bernoulli throat speedup, traveling Kelvin-wave modes ($m = 3, 5$), 360° gimbal precession with live-Z volumetric depth shading, and azimuth-staggered crystallization home.
   - **🐦 Murmuration**: Emergent 3D spatial-grid Boids starling flock on the Web Worker (with CPU fallback) — contiguous lift-off cascade, local neighborhood alignment, ribbon cohesion, density separation pressure, timed falcon dive splits with live startle sparks, native velocity trails, live Z-depth & wingbeat shimmer shading, a tightening dusk roost spiral, and precision landing.
 - **🎨 Dynamic Themes & Custom Fonts**:
   - 5 rich color themes (**Ember**, **Arctic**, **Toxic**, **Neon**, **Sakura**) with vertical spatial gradients, hover glows, and visual gradient swatches.

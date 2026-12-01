@@ -174,11 +174,13 @@ self.onmessage = function (e) {
             driftDuration,
             contractionDuration,
             explosionMaxDistMultiplier,
+            knotScale,
             sourceGeneration: updateSourceGeneration,
             motionToken
         } = data;
 
         if (!posHome) return;
+        if (knotScale > 0) pattern.knotScale = knotScale;
 
         if (typeof motionToken === 'number' && motionToken !== lastMotionToken) {
             lastMotionToken = motionToken;

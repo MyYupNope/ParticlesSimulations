@@ -7,7 +7,7 @@ import { waitForRender } from './helpers';
 // headless software WebGL under parallel load. Expected styles:
 // 0 = EXPLODE (uniform sphere), 1 = TORNADO (screen-space funnel in X/Z swirl
 // with screen-up Y lift), 2 = BREEZE (strong coherent gust), 3 = KINETIC rays,
-// 4 = TORUS (trefoil torus knot), 5 = MURMURATION (flock).
+// 4 = TORUS (poloidal vortex ring), 5 = MURMURATION (flock).
 async function getPattern(page, url, chip, expectedStyle) {
     await page.goto(url);
     await waitForRender(page);
@@ -140,7 +140,7 @@ test('BREEZE preset flows in one coherent horizontal direction', async ({ page }
     assertBreeze((await getPattern(page, '/', 'BREEZE', 2)).dirs);
 });
 
-test('TORUS preset triggers cleanly in trefoil mode', async ({ page }) => {
+test('TORUS preset triggers cleanly in poloidal vortex ring mode', async ({ page }) => {
     const { dirs } = await getPattern(page, '/', 'TORUS', 4);
     expect(dirs.length).toBeGreaterThan(50);
 });
@@ -284,10 +284,46 @@ test('TORUS runs its full cycle without console errors and recovers', async ({ p
     // Assert physics worker remains active without error fallback
     expect(await page.evaluate(() => window.__artzDebug.usingWorker)).toBe(true);
 
-    // Wait for the full ~16s torus knot cycle to complete
+    // Wait into active Phase 2 poloidal roll and verify displacement & bounded ring geometry
+    await page.waitForFunction(() => {
+        const s = window.__artzDebug.snapshot(1);
+        return s.explosionActive && s.elapsed >= 3.2;
+    }, null, { timeout: 15_000 });
+
+    const vortex = await page.evaluate(() => {
+        const s = window.__artzDebug.snapshot(256);
+        let dispSum = 0, maxR = 0;
+        const n = s.position.length / 3;
+        for (let i = 0; i < n; i++) {
+            const ix = i * 3;
+            const dx = s.position[ix] - s.home[ix];
+            const dy = s.position[ix + 1] - s.home[ix + 1];
+            const dz = s.position[ix + 2] - s.home[ix + 2];
+            dispSum += Math.hypot(dx, dy, dz);
+            maxR = Math.max(maxR, Math.hypot(s.position[ix], s.position[ix + 1], s.position[ix + 2]));
+        }
+        return {
+            activeStyle: s.activeStyle,
+            meanDisp: n > 0 ? dispSum / n : 0,
+            maxR
+        };
+    });
+    expect(vortex.activeStyle).toBe(4);
+    expect(vortex.meanDisp).toBeGreaterThan(3.0);
+    expect(vortex.maxR).toBeLessThan(45);
+
+    // Wait for the full 14s poloidal vortex cycle to complete
     await page.waitForFunction(() => !window.__artzDebug.snapshot(1).explosionActive, null, {
         timeout: 24_000
     });
+    await page.waitForTimeout(100);
+
+    const recovered = await page.evaluate(() => window.__artzDebug.snapshot(128));
+    let maxRecoveryError = 0;
+    for (let i = 0; i < recovered.position.length; i++) {
+        maxRecoveryError = Math.max(maxRecoveryError, Math.abs(recovered.position[i] - recovered.home[i]));
+    }
+    expect(maxRecoveryError).toBeLessThan(1e-4);
 
     // The context line returns to the default hint after the cycle
     await page.waitForFunction(() => {
