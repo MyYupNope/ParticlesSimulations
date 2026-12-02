@@ -846,7 +846,7 @@ function stepFlockSubstep(flock, posHome, subDt, elapsed, cfg) {
                 let ex = rx - predDx * dot;
                 let ey = ry - predDy * dot;
                 let ez = rz - predDz * dot;
-                const eLen = Math.hypot(ex, ey, ez);
+                const eLen = Math.sqrt(ex * ex + ey * ey + ez * ez);
                 if (eLen > 1e-4) {
                     ex /= eLen; ey /= eLen; ez /= eLen;
                 } else {
@@ -869,7 +869,7 @@ function stepFlockSubstep(flock, posHome, subDt, elapsed, cfg) {
         }
 
         // Limit acceleration so birds bank smoothly rather than snapping
-        const aMag = Math.hypot(ax, ay, az);
+        const aMag = Math.sqrt(ax * ax + ay * ay + az * az);
         const maxAccel = 48.0 + panicBoost * 6.0;
         if (aMag > maxAccel) {
             const sc = maxAccel / aMag;
@@ -884,7 +884,7 @@ function stepFlockSubstep(flock, posHome, subDt, elapsed, cfg) {
         const targetCruise = (cruiseBase * speedScale[i] + panicBoost) * (1.0 - 0.58 * settleSmooth);
         const minSpd = Math.max(2.5, targetCruise * 0.72 * invMinSpeedBase);
         const maxSpd = Math.max(4.0, targetCruise * 1.28);
-        const spd = Math.hypot(vx, vy, vz);
+        const spd = Math.sqrt(vx * vx + vy * vy + vz * vz);
         if (spd > 1e-4) {
             let clampedSpd = spd;
             if (spd < minSpd) clampedSpd = spd + (minSpd - spd) * Math.min(1.0, subDt * 6.0);
@@ -1021,26 +1021,67 @@ export function hasActiveRipples(ripples) {
     return false;
 }
 
-// Summed target displacement of all active wavefronts at a point:
-// a radial XY push (visible under the orthographic camera) plus a small
-// Z lift that feeds the depth-cue shading. The sin(pi*s) profile makes a
-// smooth 0..1..0 pulse centered on the wavefront, so displacement rises and
-// falls cleanly as the ring passes through a particle.
+// Pack active ripple wavefronts once per frame into a flat stride-5 Float32Array
+// [x, y, ringR, invWidth, ampExp] so particle loops incur zero object allocations
+// and compute Math.exp() once per active slot rather than once per particle.
+export function packActiveRipples(ripples, outPacked) {
+    let count = 0;
+    for (let o = 0; o < ripples.length; o += 4) {
+        const amp = ripples[o + 3];
+        if (amp <= 0) continue;
+        const age = ripples[o + 2];
+        const speed = 9.0 + 2.5 * amp;
+        const decay = 2.2 - 0.3 * amp;
+        const width = 2.0 + 0.75 * amp;
+        const p = count * 5;
+        outPacked[p] = ripples[o];
+        outPacked[p + 1] = ripples[o + 1];
+        outPacked[p + 2] = age * speed;
+        outPacked[p + 3] = 1.0 / width;
+        outPacked[p + 4] = Math.exp(-decay * age) * amp;
+        count++;
+    }
+    return count;
+}
+
+export function rippleOffsetPacked(px, py, pz, packed, packedCount, out) {
+    let dx = 0, dy = 0, dz = 0;
+    for (let r = 0; r < packedCount; r++) {
+        const p = r * 5;
+        const vx = px - packed[p];
+        const vy = py - packed[p + 1];
+        const dist = Math.sqrt(vx * vx + vy * vy);
+        if (dist < 0.0001) continue;
+        const s = 1.0 - Math.abs(dist - packed[p + 2]) * packed[p + 3];
+        if (s <= 0) continue;
+        const bump = Math.sin(Math.PI * s) * packed[p + 4];
+        const radial = bump * RIPPLE_HEIGHT / dist;
+        dx += vx * radial;
+        dy += vy * radial;
+        dz += bump * RIPPLE_Z_LIFT;
+    }
+    out.x = dx; out.y = dy; out.z = dz;
+    return out;
+}
+
+// Summed target displacement of all active wavefronts at a point (zero-alloc).
 export function rippleOffset(px, py, pz, ripples, out) {
     let dx = 0, dy = 0, dz = 0;
     for (let o = 0; o < ripples.length; o += 4) {
         const amp = ripples[o + 3];
         if (amp <= 0) continue;
         const age = ripples[o + 2];
-        const profile = rippleProfile(amp);
+        const speed = 9.0 + 2.5 * amp;
+        const decay = 2.2 - 0.3 * amp;
+        const width = 2.0 + 0.75 * amp;
         const vx = px - ripples[o];
         const vy = py - ripples[o + 1];
         const dist = Math.sqrt(vx * vx + vy * vy);
         if (dist < 0.0001) continue;
-        const ringR = age * profile.speed;
-        const s = 1 - Math.abs(dist - ringR) / profile.width;
+        const ringR = age * speed;
+        const s = 1 - Math.abs(dist - ringR) / width;
         if (s <= 0) continue;
-        const bump = Math.sin(Math.PI * s) * Math.exp(-profile.decay * age) * amp;
+        const bump = Math.sin(Math.PI * s) * Math.exp(-decay * age) * amp;
         const radial = bump * RIPPLE_HEIGHT / dist;
         dx += vx * radial;
         dy += vy * radial;

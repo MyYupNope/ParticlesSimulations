@@ -15,7 +15,9 @@ import {
     createMurmurationState,
     resetMurmurationState,
     stepMurmurationFlock,
-    rippleOffset,
+    RIPPLE_COUNT,
+    packActiveRipples,
+    rippleOffsetPacked,
     hasActiveRipples
 } from './physics-math.js';
 
@@ -36,6 +38,7 @@ const workerFlock = createMurmurationState();
 const DIRECTIONS_VERIFY = 384;
 const _workerRes = { x: 0, y: 0, z: 0 };
 const _workerRipple = { x: 0, y: 0, z: 0 };
+const _packedRipples = new Float32Array(RIPPLE_COUNT * 5);
 
 self.onmessage = function (e) {
     const { type, data, seq } = e.data;
@@ -216,6 +219,8 @@ self.onmessage = function (e) {
         }
 
         const dt60 = dt * 60;
+        const packedCount = hasRipples ? packActiveRipples(ripples, _packedRipples) : 0;
+        let maxSpringSq = 0;
 
         for (let i = 0; i < count; i++) {
             const ix = i * 3, iy = ix + 1, iz = ix + 2;
@@ -284,24 +289,41 @@ self.onmessage = function (e) {
             // and the spring then relaxes the displacement home. Same integrator
             // form as the main-thread CPU fallback (kernel parity).
             let tdx = 0, tdy = 0, tdz = 0;
-            if (hasRipples) {
-                rippleOffset(currentX, currentY, currentZ, ripples, _workerRipple);
+            if (packedCount > 0) {
+                rippleOffsetPacked(currentX, currentY, currentZ, _packedRipples, packedCount, _workerRipple);
                 tdx = _workerRipple.x;
                 tdy = _workerRipple.y;
                 tdz = _workerRipple.z;
             }
 
-            springVel[ix] = (springVel[ix] + (tdx - springDisp[ix]) * kFrame) * dampFrame;
-            springVel[iy] = (springVel[iy] + (tdy - springDisp[iy]) * kFrame) * dampFrame;
-            springVel[iz] = (springVel[iz] + (tdz - springDisp[iz]) * kFrame) * dampFrame;
+            const sdx = springDisp[ix], sdy = springDisp[iy], sdz = springDisp[iz];
+            const vx = (springVel[ix] + (tdx - sdx) * kFrame) * dampFrame;
+            const vy = (springVel[iy] + (tdy - sdy) * kFrame) * dampFrame;
+            const vz = (springVel[iz] + (tdz - sdz) * kFrame) * dampFrame;
+            springVel[ix] = vx;
+            springVel[iy] = vy;
+            springVel[iz] = vz;
 
-            springDisp[ix] += springVel[ix] * dt60;
-            springDisp[iy] += springVel[iy] * dt60;
-            springDisp[iz] += springVel[iz] * dt60;
+            const nx = sdx + vx * dt60;
+            const ny = sdy + vy * dt60;
+            const nz = sdz + vz * dt60;
+            springDisp[ix] = nx;
+            springDisp[iy] = ny;
+            springDisp[iz] = nz;
 
-            posLive[ix] = bx + springDisp[ix];
-            posLive[iy] = by + springDisp[iy];
-            posLive[iz] = bz + springDisp[iz];
+            const energySq = nx * nx + ny * ny + nz * nz + vx * vx + vy * vy + vz * vz;
+            if (energySq > maxSpringSq) maxSpringSq = energySq;
+
+            posLive[ix] = bx + nx;
+            posLive[iy] = by + ny;
+            posLive[iz] = bz + nz;
+        }
+
+        const settled = !isExploding && !hasRipples && maxSpringSq < 1e-10;
+        if (settled) {
+            springDisp.fill(0);
+            springVel.fill(0);
+            posLive.set(posHome);
         }
 
         self.postMessage({
@@ -309,6 +331,7 @@ self.onmessage = function (e) {
             posLive,
             springDisp,
             springVel,
+            settled,
             travelRadius: Math.sqrt(maxTravelSq),
             predatorStrike,
             sourceGeneration: updateSourceGeneration,

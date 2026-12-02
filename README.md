@@ -36,10 +36,10 @@ The project is a **vanilla JS/HTML** app (no component framework) built around a
   - **🐦 Murmuration**: Emergent 3D spatial-grid Boids starling flock on the Web Worker (with CPU fallback) — contiguous lift-off cascade, local neighborhood alignment, ribbon cohesion, density separation pressure, timed falcon dive splits with live startle sparks, native velocity trails, live Z-depth & wingbeat shimmer shading, a tightening dusk roost spiral, and precision landing.
 - **🎨 Dynamic Themes & Custom Fonts**:
   - 5 rich color themes (**Ember**, **Arctic**, **Toxic**, **Neon**, **Sakura**) with vertical spatial gradients, hover glows, and visual gradient swatches.
-  - Google Fonts integration (**Outfit**, **Fira Code**, **Pacifico**, **Playfair Display**) with automatic preloading and canvas rasterization.
+  - Google Fonts integration (**Outfit**, **Fira Code**, **Pacifico**, **Playfair Display**) with on-demand lazy loading and canvas rasterization.
 - **🖼️ Emoji & Image Sampling**:
   - High-density raster sampling that preserves source colors, glyph features, and transparency masks.
 - **🚀 High-Performance Dual-Engine Architecture**:
-  - Hardware-accelerated GLSL vertex shaders for 60+ FPS rendering.
-  - Multi-threaded Web Worker CPU fallback with double-buffered physics slots.
+  - Hardware-accelerated GLSL vertex shaders for 60+ FPS rendering, with adaptive DPR scaling and cached projection matrices.
+  - Multi-threaded Web Worker physics and CPU fallback with double-buffered slots, idle sleep gating, background-tab `rAF` pause, zero-alloc ripple kernels, and reused shader/mesh pools.
 

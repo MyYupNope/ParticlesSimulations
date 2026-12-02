@@ -22,7 +22,8 @@ import {
     emitRipple,
     ageRipples,
     hasActiveRipples,
-    rippleOffset,
+    packActiveRipples,
+    rippleOffsetPacked,
     rippleProfile
 } from './physics-math.js';
 import {
@@ -51,6 +52,7 @@ import {
 // ---------------------------------------------
 // Frustum angle that mirrors the old perspective camera's framing.
 const CAMERA_ANGLE_DEG = 75;
+const TAN_HALF_FOV = Math.tan(CAMERA_ANGLE_DEG * Math.PI / 360);
 
 const CONFIG = {
     // Camera
@@ -389,6 +391,7 @@ uniform float uKnotScale;
 // Hover ripples: vec4 slots (x, y, age, amp) in local space, amp <= 0 = inactive.
 // Ages advance on the CPU each frame; the shader only flashes light on wavefronts
 // (displacement runs through the spring integrator on the CPU/worker side).
+uniform float uHasRipples;
 uniform vec4 uRipples[8];
 // Pre-explosion tap indicator: vec4 (x, y, age, tapCount) in local space,
 // tapCount 0 = inactive. Pure glow marker, no displacement.
@@ -794,18 +797,20 @@ void main() {
     // decay 2.2-0.3*amp, width 2.0+0.75*amp — bigger splashes spread faster,
     // reach farther, and stay bright en route.
     float waveGlow = 0.0;
-    for (int r = 0; r < 8; r++) {
-        vec4 rp = uRipples[r];
-        if (rp.w > 0.0) {
-            float dist = distance(livePos.xy, rp.xy);
-            float ringR = rp.z * (9.0 + 2.5 * rp.w);
-            float s = 1.0 - abs(dist - ringR) / (2.0 + 0.75 * rp.w);
-            if (s > 0.0) {
-                waveGlow += sin(3.14159265 * s) * exp(-(2.2 - 0.3 * rp.w) * rp.z) * rp.w * 0.35;
+    if (uHasRipples > 0.5) {
+        for (int r = 0; r < 8; r++) {
+            vec4 rp = uRipples[r];
+            if (rp.w > 0.0) {
+                float dist = distance(livePos.xy, rp.xy);
+                float ringR = rp.z * (9.0 + 2.5 * rp.w);
+                float s = 1.0 - abs(dist - ringR) / (2.0 + 0.75 * rp.w);
+                if (s > 0.0) {
+                    waveGlow += sin(3.14159265 * s) * exp(-(2.2 - 0.3 * rp.w) * rp.z) * rp.w * 0.35;
+                }
             }
         }
+        waveGlow = clamp(waveGlow, 0.0, 1.0);
     }
-    waveGlow = clamp(waveGlow, 0.0, 1.0);
     // Tap indicator ping: a small, quick sonar ring marking each of the first
     // two taps of the explode gesture. Subtle by design — light only, no push.
     if (uTapRing.w > 0.0) {
@@ -1035,6 +1040,7 @@ const render = {
     particles: null,
     clock: new Clock(),
     trailPoints: null,
+    trailMaterial: null,
     trailData: null,
     trailLive: null,
     trailPosAttr: null,
@@ -1051,6 +1057,9 @@ const render = {
     prevDt: 0,
     prevKFrame: 0,
     prevDampFrame: 0,
+    lastCamZ: -1,
+    lastCamAspect: -1,
+    lastFpsText: ''
 };
 
 // Physics state
@@ -1073,6 +1082,8 @@ const physics = {
     motionToken: 0,     // Reject worker results from an older blast/recovery phase
     explosionStartTime: -1,
     positionsDirty: false, // true when a fresh worker result (or fallback step) moved particles
+    springsActive: true,   // false when idle & settled at home so worker/VBO uploads sleep
+    settledFrames: 0,      // consecutive settled worker replies (clears both double-buffered slots)
     randomized: null,      // { dirs, style } echo of the active blast's generated directions
 };
 
@@ -1148,6 +1159,7 @@ const chargeCursor = {
     x: 0,
     y: 0,
     visible: false,  // a charge press is currently in progress
+    prevCharging: false,
     scale: 1
 };
 
@@ -1177,10 +1189,13 @@ const rippleCursor = {
 };
 const _rippleRes = { x: 0, y: 0, z: 0 };
 const _ripplePoint = new Vector3();
+const _packedRipples = new Float32Array(RIPPLE_COUNT * 5);
 
 function emitHoverRipple(x, y, amp) {
     emitRipple(rippleState, rippleCursor.idx, x, y, amp);
     rippleCursor.idx = (rippleCursor.idx + 1) % RIPPLE_COUNT;
+    physics.springsActive = true;
+    physics.settledFrames = 0;
 }
 
 function clearRipples() {
@@ -1242,6 +1257,7 @@ const uniforms = {
     uBreezeIntensity: { value: 1.0 },
     uBreezeSwirl: { value: 0.0 },
     uKnotScale: { value: 11.0 },
+    uHasRipples: { value: 0.0 },
     uRipples: { value: Array.from({ length: RIPPLE_COUNT }, () => new Vector4(0, 0, 0, 0)) },
     uTapRing: { value: new Vector4(0, 0, 0, 0) }
 };
@@ -1383,16 +1399,39 @@ function scheduleContractionRumble(duration) {
         console.warn('Rumble synthesis error:', err);
     }
 }
-const loadedFonts = new Set(['Outfit']);
+const LAZY_FONT_URLS = {
+    'Fira Code': 'https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;600;700&display=swap',
+    'Pacifico': 'https://fonts.googleapis.com/css2?family=Pacifico&display=swap',
+    'Playfair Display': 'https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400;0,700;1,400&display=swap'
+};
+const loadedFonts = new Set();
+const injectedFontLinks = new Set();
 
 // ---------------------------------------------
-// Font Loading Optimization
+// Font Loading Optimization (Lazy on-demand)
 // ---------------------------------------------
-async function ensureFontLoaded(fontFamily) {
+async function ensureFontLoaded(fontFamily, timeoutMs = 1200) {
     if (!fontFamily) return;
     const fontSpec = `bold ${CONFIG.fontSize}px "${fontFamily}"`;
+    if (loadedFonts.has(fontFamily) && document.fonts.check(fontSpec)) return;
+
+    const url = LAZY_FONT_URLS[fontFamily];
+    if (url && !injectedFontLinks.has(fontFamily)) {
+        injectedFontLinks.add(fontFamily);
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = url;
+        document.head.appendChild(link);
+    }
+
     try {
-        await document.fonts.load(fontSpec);
+        await Promise.race([
+            document.fonts.load(fontSpec),
+            new Promise((resolve) => setTimeout(resolve, timeoutMs))
+        ]);
+        if (document.fonts.check(fontSpec)) {
+            loadedFonts.add(fontFamily);
+        }
     } catch (err) {
         console.warn(`Font load note for "${fontFamily}":`, err);
     }
@@ -1471,6 +1510,125 @@ function sampleTextPoints(text) {
 let imageCanvas = null;
 let imageCtx = null;
 
+// Shared two-pass extruded-raster packer for Image and Emoji modes.
+// Pre-allocates exact typed arrays (eliminating 10+ dynamic JS array allocations).
+function packExtrudedRaster(canvas, imgData, size, step, alphaThreshold, depthRange, backStride) {
+    let baseCount = 0;
+    let edgeCount = 0;
+    let minX = Infinity, maxX = -Infinity;
+    let minY = Infinity, maxY = -Infinity;
+
+    // Pass 1: count sampled points, boundary edges, and exact bounding box
+    for (let y = 0; y < size; y += step) {
+        for (let x = 0; x < size; x += step) {
+            const alpha = imgData[(y * size + x) * 4 + 3];
+            if (alpha <= alphaThreshold) continue;
+            baseCount++;
+            const leftA = (x - step >= 0) ? imgData[(y * size + (x - step)) * 4 + 3] : 0;
+            const rightA = (x + step < size) ? imgData[(y * size + (x + step)) * 4 + 3] : 0;
+            const upA = (y - step >= 0) ? imgData[((y - step) * size + x) * 4 + 3] : 0;
+            const downA = (y + step < size) ? imgData[((y + step) * size + x) * 4 + 3] : 0;
+            if (leftA <= alphaThreshold || rightA <= alphaThreshold || upA <= alphaThreshold || downA <= alphaThreshold) {
+                edgeCount++;
+            }
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+        }
+    }
+
+    if (baseCount === 0) return null;
+
+    const sourceWidthPx = Math.max(maxX - minX, 1);
+    const sourceHeightPx = Math.max(maxY - minY, 1);
+    const scale = CONFIG.targetWorldWidth / Math.max(sourceWidthPx, sourceHeightPx);
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    const halfD = depthRange * 0.5;
+    const invSize = 1.0 / size;
+
+    const backCount = Math.ceil(baseCount / backStride);
+    const totalOut = backCount + edgeCount * 2 + baseCount;
+
+    const flat = new Float32Array(totalOut * 3);
+    const uvs = new Float32Array(totalOut * 2);
+    const colorsOut = new Uint8Array(totalOut * 3);
+    const coversOut = new Uint8Array(totalOut);
+    const sizesOut = new Uint8Array(totalOut);
+    sizesOut.fill(1);
+
+    let backCursor = 0;
+    let rimCursor = backCount;
+    let frontCursor = backCount + edgeCount * 2;
+    let baseIdx = 0;
+
+    // Pass 2: stream directly into back, extrusion rim, and front face slots
+    for (let y = 0; y < size; y += step) {
+        for (let x = 0; x < size; x += step) {
+            const p = (y * size + x) * 4;
+            const alpha = imgData[p + 3];
+            if (alpha <= alphaThreshold) continue;
+
+            const r = imgData[p], g = imgData[p + 1], b = imgData[p + 2];
+            const wx = (x - cx) * scale;
+            const wy = (cy - y) * scale;
+            const u = x * invSize;
+            const v = 1.0 - y * invSize;
+
+            if (baseIdx % backStride === 0) {
+                const b3 = backCursor * 3, b2 = backCursor * 2;
+                flat[b3] = wx; flat[b3 + 1] = wy; flat[b3 + 2] = -halfD;
+                uvs[b2] = u; uvs[b2 + 1] = v;
+                colorsOut[b3] = r; colorsOut[b3 + 1] = g; colorsOut[b3 + 2] = b;
+                coversOut[backCursor] = alpha;
+                backCursor++;
+            }
+
+            const leftA = (x - step >= 0) ? imgData[(y * size + (x - step)) * 4 + 3] : 0;
+            const rightA = (x + step < size) ? imgData[(y * size + (x + step)) * 4 + 3] : 0;
+            const upA = (y - step >= 0) ? imgData[((y - step) * size + x) * 4 + 3] : 0;
+            const downA = (y + step < size) ? imgData[((y + step) * size + x) * 4 + 3] : 0;
+            if (leftA <= alphaThreshold || rightA <= alphaThreshold || upA <= alphaThreshold || downA <= alphaThreshold) {
+                const r1_3 = rimCursor * 3, r1_2 = rimCursor * 2;
+                flat[r1_3] = wx; flat[r1_3 + 1] = wy; flat[r1_3 + 2] = -halfD * 0.33;
+                uvs[r1_2] = u; uvs[r1_2 + 1] = v;
+                colorsOut[r1_3] = r; colorsOut[r1_3 + 1] = g; colorsOut[r1_3 + 2] = b;
+                coversOut[rimCursor] = alpha;
+                rimCursor++;
+
+                const r2_3 = rimCursor * 3, r2_2 = rimCursor * 2;
+                flat[r2_3] = wx; flat[r2_3 + 1] = wy; flat[r2_3 + 2] = halfD * 0.33;
+                uvs[r2_2] = u; uvs[r2_2 + 1] = v;
+                colorsOut[r2_3] = r; colorsOut[r2_3 + 1] = g; colorsOut[r2_3 + 2] = b;
+                coversOut[rimCursor] = alpha;
+                rimCursor++;
+            }
+
+            const f3 = frontCursor * 3, f2 = frontCursor * 2;
+            flat[f3] = wx; flat[f3 + 1] = wy; flat[f3 + 2] = halfD;
+            uvs[f2] = u; uvs[f2 + 1] = v;
+            colorsOut[f3] = r; colorsOut[f3 + 1] = g; colorsOut[f3 + 2] = b;
+            coversOut[frontCursor] = alpha;
+            frontCursor++;
+
+            baseIdx++;
+        }
+    }
+
+    return {
+        flat,
+        uvs,
+        colors: colorsOut,
+        covers: coversOut,
+        sizes: sizesOut,
+        featureCount: baseCount,
+        frontCount: baseCount,
+        bounds: { w: sourceWidthPx, h: sourceHeightPx },
+        sourceCanvas: canvas
+    };
+}
+
 function sampleImagePoints(image) {
     if (!image) return null;
     const sourceWidth = image.naturalWidth || image.width;
@@ -1502,122 +1660,11 @@ function sampleImagePoints(image) {
     ctx.drawImage(image, drawX, drawY, drawWidth, drawHeight);
 
     const imgData = ctx.getImageData(0, 0, size, size).data;
-    const step = CONFIG.imagePixelStep;
-    const alphaThreshold = CONFIG.imageAlphaThreshold;
-    const basePoints = [];
-    const colors = [];
-    const covers = [];
-    const sizes = [];
-    const isEdgeList = [];
-    let minX = Infinity, maxX = -Infinity;
-    let minY = Infinity, maxY = -Infinity;
-
-    const alphaOf = (x, y) => {
-        if (x < 0 || y < 0 || x >= size || y >= size) return 0;
-        return imgData[(y * size + x) * 4 + 3];
-    };
-
-    for (let y = 0; y < size; y += step) {
-        for (let x = 0; x < size; x += step) {
-            const i = (y * size + x) * 4;
-            const alpha = imgData[i + 3];
-            if (alpha <= alphaThreshold) continue;
-
-            basePoints.push(x, y);
-            colors.push(imgData[i], imgData[i + 1], imgData[i + 2]);
-            covers.push(alpha);
-            sizes.push(1);
-
-            const isBoundary = alphaOf(x - step, y) <= alphaThreshold
-                || alphaOf(x + step, y) <= alphaThreshold
-                || alphaOf(x, y - step) <= alphaThreshold
-                || alphaOf(x, y + step) <= alphaThreshold;
-            isEdgeList.push(isBoundary);
-
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-            if (y < minY) minY = y;
-            if (y > maxY) maxY = y;
-        }
-    }
-
-    if (basePoints.length === 0) return null;
-
-    const sourceWidthPx = Math.max(maxX - minX, 1);
-    const sourceHeightPx = Math.max(maxY - minY, 1);
-    const scale = CONFIG.targetWorldWidth / Math.max(sourceWidthPx, sourceHeightPx);
-    const cx = (minX + maxX) / 2;
-    const cy = (minY + maxY) / 2;
-
-    const depthRange = CONFIG.imageDepthRange || 5.0;
-    const halfD = depthRange * 0.5;
-    const baseCount = basePoints.length / 2;
-
-    const outPts = [];
-    const outUVs = [];
-    const outColors = [];
-    const outCovers = [];
-    const outSizes = [];
-
-    // 1. Back Face (drawn first)
-    for (let i = 0; i < baseCount; i += 8) {
-        const px = basePoints[i * 2], py = basePoints[i * 2 + 1];
-        outPts.push((px - cx) * scale, (cy - py) * scale, -halfD);
-        outUVs.push(px / size, 1.0 - (py / size));
-        outColors.push(colors[i * 3], colors[i * 3 + 1], colors[i * 3 + 2]);
-        outCovers.push(covers[i]);
-        outSizes.push(sizes[i]);
-    }
-
-    // 2. Extrusion Side Rims (drawn second)
-    for (let i = 0; i < baseCount; i++) {
-        if (!isEdgeList[i]) continue;
-        const px = basePoints[i * 2], py = basePoints[i * 2 + 1];
-        const r = colors[i * 3], g = colors[i * 3 + 1], b = colors[i * 3 + 2];
-        const a = covers[i], s = sizes[i];
-        const u = px / size, v = 1.0 - (py / size);
-        const wx = (px - cx) * scale, wy = (cy - py) * scale;
-
-        outPts.push(wx, wy, -halfD * 0.33);
-        outUVs.push(u, v);
-        outColors.push(r, g, b);
-        outCovers.push(a);
-        outSizes.push(s);
-
-        outPts.push(wx, wy, halfD * 0.33);
-        outUVs.push(u, v);
-        outColors.push(r, g, b);
-        outCovers.push(a);
-        outSizes.push(s);
-    }
-
-    // 3. Front Face (drawn LAST, on top of everything)
-    for (let i = 0; i < baseCount; i++) {
-        const px = basePoints[i * 2], py = basePoints[i * 2 + 1];
-        outPts.push((px - cx) * scale, (cy - py) * scale, halfD);
-        outUVs.push(px / size, 1.0 - (py / size));
-        outColors.push(colors[i * 3], colors[i * 3 + 1], colors[i * 3 + 2]);
-        outCovers.push(covers[i]);
-        outSizes.push(sizes[i]);
-    }
-
-    const flat = new Float32Array(outPts);
-    const uvs = new Float32Array(outUVs);
-    const colorsOut = new Uint8Array(outColors);
-    const coversOut = new Uint8Array(outCovers);
-    const sizesOut = new Uint8Array(outSizes);
-
-    return {
-        flat,
-        uvs,
-        colors: colorsOut,
-        covers: coversOut,
-        sizes: sizesOut,
-        featureCount: baseCount,
-        frontCount: baseCount,
-        bounds: { w: sourceWidthPx, h: sourceHeightPx },
-        sourceCanvas: canvas
-    };
+    return packExtrudedRaster(
+        canvas, imgData, size,
+        CONFIG.imagePixelStep, CONFIG.imageAlphaThreshold,
+        CONFIG.imageDepthRange || 5.0, 8
+    );
 }
 
 // ---------------------------------------------
@@ -1645,122 +1692,11 @@ function sampleEmojiPoints(emoji) {
     ctx.fillText(emoji, size / 2, size / 2 + size * 0.02);
 
     const imgData = ctx.getImageData(0, 0, size, size).data;
-    const step = CONFIG.emojiPixelStep || 2;
-    const alphaThr = CONFIG.pixelThreshold;     // coverage mask (0-255)
-
-    const basePoints = [];
-    const colors = [];
-    const covers = [];
-    const sizes = [];
-    const isEdgeList = [];
-    let minX = Infinity, maxX = -Infinity;
-    let minY = Infinity, maxY = -Infinity;
-
-    const alphaOf = (x, y) => {
-        if (x < 0 || y < 0 || x >= size || y >= size) return 0;
-        return imgData[(y * size + x) * 4 + 3];
-    };
-
-    // Single uniform raster grid sampling across the entire emoji (equal density everywhere)
-    for (let y = 0; y < size; y += step) {
-        for (let x = 0; x < size; x += step) {
-            const i = (y * size + x) * 4;
-            const alpha = imgData[i + 3];
-            if (alpha <= alphaThr) continue;
-
-            basePoints.push(x, y);
-            colors.push(imgData[i], imgData[i + 1], imgData[i + 2]);
-            covers.push(alpha);
-            sizes.push(1); // Uniform dot size across all regions
-
-            const isBoundary = alphaOf(x - step, y) <= alphaThr
-                || alphaOf(x + step, y) <= alphaThr
-                || alphaOf(x, y - step) <= alphaThr
-                || alphaOf(x, y + step) <= alphaThr;
-            isEdgeList.push(isBoundary);
-
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-            if (y < minY) minY = y;
-            if (y > maxY) maxY = y;
-        }
-    }
-
-    if (basePoints.length === 0) return null;
-
-    const scale = CONFIG.targetWorldWidth / Math.max(maxX - minX, 1);
-    const cx = (minX + maxX) / 2;
-    const cy = (minY + maxY) / 2;
-
-    const depthRange = CONFIG.emojiDepthRange || 5.0;
-    const halfD = depthRange * 0.5;
-    const baseCount = basePoints.length / 2;
-
-    const outPts = [];
-    const outUVs = [];
-    const outColors = [];
-    const outCovers = [];
-    const outSizes = [];
-
-    // 1. Back Face (z = -halfD, sampled at 4px stride, drawn first behind)
-    for (let i = 0; i < baseCount; i += 4) {
-        const px = basePoints[i * 2], py = basePoints[i * 2 + 1];
-        outPts.push((px - cx) * scale, (cy - py) * scale, -halfD);
-        outUVs.push(px / size, 1.0 - (py / size));
-        outColors.push(colors[i * 3], colors[i * 3 + 1], colors[i * 3 + 2]);
-        outCovers.push(covers[i]);
-        outSizes.push(1);
-    }
-
-    // 2. Extrusion Side Rims (silhouette perimeter pixels along depth)
-    for (let i = 0; i < baseCount; i++) {
-        if (!isEdgeList[i]) continue;
-        const px = basePoints[i * 2], py = basePoints[i * 2 + 1];
-        const r = colors[i * 3], g = colors[i * 3 + 1], b = colors[i * 3 + 2];
-        const a = covers[i];
-        const u = px / size, v = 1.0 - (py / size);
-        const wx = (px - cx) * scale, wy = (cy - py) * scale;
-
-        outPts.push(wx, wy, -halfD * 0.33);
-        outUVs.push(u, v);
-        outColors.push(r, g, b);
-        outCovers.push(a);
-        outSizes.push(1);
-
-        outPts.push(wx, wy, halfD * 0.33);
-        outUVs.push(u, v);
-        outColors.push(r, g, b);
-        outCovers.push(a);
-        outSizes.push(1);
-    }
-
-    // 3. Front Face (z = +halfD, 100% full uniform density, drawn last on top)
-    for (let i = 0; i < baseCount; i++) {
-        const px = basePoints[i * 2], py = basePoints[i * 2 + 1];
-        outPts.push((px - cx) * scale, (cy - py) * scale, halfD);
-        outUVs.push(px / size, 1.0 - (py / size));
-        outColors.push(colors[i * 3], colors[i * 3 + 1], colors[i * 3 + 2]);
-        outCovers.push(covers[i]);
-        outSizes.push(1);
-    }
-
-    const flat = new Float32Array(outPts);
-    const uvs = new Float32Array(outUVs);
-    const colorsOut = new Uint8Array(outColors);
-    const coversOut = new Uint8Array(outCovers);
-    const sizesOut = new Uint8Array(outSizes);
-
-    return {
-        flat,
-        uvs,
-        colors: colorsOut,
-        covers: coversOut,
-        sizes: sizesOut,
-        featureCount: baseCount,
-        frontCount: baseCount,
-        bounds: { w: maxX - minX, h: maxY - minY },
-        sourceCanvas: canvas
-    };
+    return packExtrudedRaster(
+        canvas, imgData, size,
+        CONFIG.emojiPixelStep || 2, CONFIG.pixelThreshold,
+        CONFIG.emojiDepthRange || 5.0, 4
+    );
 }
 
 // ---------------------------------------------
@@ -1772,16 +1708,8 @@ async function setupParticles(text, shouldScatter = false) {
     setupRequestId++;
     const currentRequestId = setupRequestId;
 
-    // Pre-load custom fonts asynchronously on demand
+    // Pre-load custom fonts asynchronously on demand (single pass; no-op when cached)
     await ensureFontLoaded(state.currentFont);
-    const fontSpec = `bold ${CONFIG.fontSize}px "${state.currentFont}"`;
-    if (!document.fonts.check(fontSpec)) {
-        try {
-            await document.fonts.load(fontSpec);
-        } catch (err) {
-            console.warn(`Failed to pre-load custom font "${state.currentFont}":`, err);
-        }
-    }
 
     // If another setup request started while waiting for fonts, drop this stale execution
     if (currentRequestId !== setupRequestId) return;
@@ -2074,8 +2002,8 @@ async function setupParticles(text, shouldScatter = false) {
         aSeedArr[i * 3 + 2] = physics.funnelRadialZ[i];
         aCustomDirArr[i] = (i % 2 === 0) ? 1.0 : -1.0;
     }
-    geo.setAttribute('aRandomDir', new BufferAttribute(new Float32Array(physics.randomDir), 3));
-    geo.setAttribute('aRandomSpeed', new BufferAttribute(new Float32Array(physics.randomSpeed), 1));
+    geo.setAttribute('aRandomDir', new BufferAttribute(physics.randomDir, 3));
+    geo.setAttribute('aRandomSpeed', new BufferAttribute(physics.randomSpeed, 1));
     geo.setAttribute('aIndex', new BufferAttribute(aIndexArr, 1));
     geo.setAttribute('aSeed', new BufferAttribute(aSeedArr, 3));
     geo.setAttribute('aCustomDir', new BufferAttribute(aCustomDirArr, 1));
@@ -2103,8 +2031,11 @@ async function setupParticles(text, shouldScatter = false) {
     uniforms.uDepthCue.value = isEmojiMessage
         ? CONFIG.emojiDepthCue
         : (isImageMessage ? CONFIG.imageDepthCue : 0.28);
-    render.particles.material.blending = isSourceMessage ? NormalBlending : AdditiveBlending;
-    render.particles.material.needsUpdate = true;
+    const nextBlending = isSourceMessage ? NormalBlending : AdditiveBlending;
+    if (render.particles.material.blending !== nextBlending) {
+        render.particles.material.blending = nextBlending;
+        render.particles.material.needsUpdate = true;
+    }
 
     // Approach C: upload the source canvas as a texture and enable texture sampling.
     // Dispose the previous texture first to prevent GPU memory leaks (the memory
@@ -2128,29 +2059,46 @@ async function setupParticles(text, shouldScatter = false) {
     // inherited angle from a previous interaction.
     render.particles.rotation.set(0, 0, 0);
 
-    // Sync initialized positions to the Web Worker. Pass CLONED copies so the worker
-    // owns its arrays and the main-thread arrays stay attached for the resident
-    // geometry attributes (homePosition) and the CPU fallback (never transferred).
+    physics.springsActive = true;
+    physics.settledFrames = 0;
+
+    // Sync initialized positions to the Web Worker using zero-copy Transferable clones
+    // so the main-thread arrays stay attached for geometry attributes and CPU fallback.
     if (physicsWorker) {
+        const wPosHome = physics.posHome.slice();
+        const wOrigin = physics.explosionOrigin.slice();
+        const wDir = physics.randomDir.slice();
+        const wSpeed = physics.randomSpeed.slice();
+        const wFunnelT = physics.funnelT.slice();
+        const wRadX = physics.funnelRadialX.slice();
+        const wRadZ = physics.funnelRadialZ.slice();
         physicsWorker.postMessage({
             type: 'init',
             data: {
-                posHome: physics.posHome.slice(),
-                explosionOrigin: physics.explosionOrigin.slice(),
-                randomDir: physics.randomDir.slice(),
-                randomSpeed: physics.randomSpeed.slice(),
-                funnelT: physics.funnelT.slice(),
-                funnelRadialX: physics.funnelRadialX.slice(),
-funnelRadialZ: physics.funnelRadialZ.slice()
+                posHome: wPosHome,
+                explosionOrigin: wOrigin,
+                randomDir: wDir,
+                randomSpeed: wSpeed,
+                funnelT: wFunnelT,
+                funnelRadialX: wRadX,
+                funnelRadialZ: wRadZ
             }
-        });
+        }, [
+            wPosHome.buffer,
+            wOrigin.buffer,
+            wDir.buffer,
+            wSpeed.buffer,
+            wFunnelT.buffer,
+            wRadX.buffer,
+            wRadZ.buffer
+        ]);
     }
 
     buildTrailsAndEmbers();
 }
 
 // Build (or rebuild) the trail-streak and ember-spark secondary layers to match the
-// current particle pool. Reused across morphs; never disposed mid-frame.
+// current particle pool. Reuses ShaderMaterials and the fixed-size ember mesh.
 function buildTrailsAndEmbers() {
     const n = physics.posLive.length;
 
@@ -2165,32 +2113,40 @@ function buildTrailsAndEmbers() {
     const tLiveAttr = new BufferAttribute(render.trailLive, 3);
     tLiveAttr.setUsage(DynamicDrawUsage);
 
-    if (render.trailPoints) {
-        render.scene.remove(render.trailPoints);
-        // Release the previous layer's GPU resources so repeated text/font changes do
-        // not leak geometries/materials until the next garbage collection.
-        render.trailPoints.geometry.dispose();
-        render.trailPoints.material.dispose();
-    }
     const tgeo = new BufferGeometry();
     tgeo.setAttribute('position', tPosAttr);
     tgeo.setAttribute('livePosition', tLiveAttr);
     tgeo.setAttribute('homePosition', new BufferAttribute(physics.posHome, 3));
     tgeo.setAttribute('funnelT', new BufferAttribute(physics.funnelT, 1));
-    render.trailPoints = new Points(tgeo, new ShaderMaterial({
-        uniforms,
-        vertexShader: trailVertexShader,
-        fragmentShader: trailFragmentShader,
-        blending: AdditiveBlending,
-        depthWrite: false,
-        transparent: true
-    }));
-    render.trailPoints.frustumCulled = false;
-    render.scene.add(render.trailPoints);
+
+    if (!render.trailMaterial) {
+        render.trailMaterial = new ShaderMaterial({
+            uniforms,
+            vertexShader: trailVertexShader,
+            fragmentShader: trailFragmentShader,
+            blending: AdditiveBlending,
+            depthWrite: false,
+            transparent: true
+        });
+    }
+    if (render.trailPoints) {
+        render.trailPoints.geometry.dispose();
+        render.trailPoints.geometry = tgeo;
+    } else {
+        render.trailPoints = new Points(tgeo, render.trailMaterial);
+        render.trailPoints.frustumCulled = false;
+        render.scene.add(render.trailPoints);
+    }
     render.trailPosAttr = tPosAttr;
     render.trailLiveAttr = tLiveAttr;
 
-    // -- Ember spark layer (capped) --------------------------------------
+    // -- Ember spark layer (fixed 300-particle pool, created once) --------
+    if (render.emberPoints) {
+        render.emberLife.fill(0);
+        render.emberLifeAttr.needsUpdate = true;
+        return;
+    }
+
     const EC = 300;
     render.emberData = new Float32Array(EC * 3);
     render.emberVel = new Float32Array(EC * 3);
@@ -2202,11 +2158,6 @@ function buildTrailsAndEmbers() {
     const eLifeAttr = new BufferAttribute(render.emberLife, 1);
     eLifeAttr.setUsage(DynamicDrawUsage);
 
-    if (render.emberPoints) {
-        render.scene.remove(render.emberPoints);
-        render.emberPoints.geometry.dispose();
-        render.emberPoints.material.dispose();
-    }
     const egeo = new BufferGeometry();
     egeo.setAttribute('position', ePosAttr);
     egeo.setAttribute('aLife', eLifeAttr);
@@ -2406,11 +2357,20 @@ function updateEmbers(dt) {
 // Mouse Utilities & Optimization
 // ---------------------------------------------
 const _vec = new Vector3();
+let cachedStageRect = { left: 0, top: 0, width: 0, height: 0 };
+
+function getStageRect() {
+    if (cachedStageRect.width > 1 && cachedStageRect.height > 1) return cachedStageRect;
+    if (render.renderer && render.renderer.domElement) {
+        cachedStageRect = render.renderer.domElement.getBoundingClientRect();
+    }
+    return cachedStageRect;
+}
 
 function updateMouse(clientX, clientY) {
-    const rect = render.renderer.domElement.getBoundingClientRect();
-    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
-    const ny = -((clientY - rect.top) / rect.height) * 2 + 1;
+    const rect = getStageRect();
+    const nx = ((clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1;
+    const ny = -((clientY - rect.top) / Math.max(rect.height, 1)) * 2 + 1;
 
     if (render.camera.isOrthographicCamera) {
         // Orthographic cameras project along parallel rays: unprojecting the
@@ -2425,9 +2385,9 @@ function updateMouse(clientX, clientY) {
 // unprojection. Uses interaction.invMatrix, refreshed every animate() frame.
 // Leaves `out` untouched for non-orthographic cameras (never the case here).
 function clientPointToLocal(clientX, clientY, out) {
-    const rect = render.renderer.domElement.getBoundingClientRect();
-    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
-    const ny = -((clientY - rect.top) / rect.height) * 2 + 1;
+    const rect = getStageRect();
+    const nx = ((clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1;
+    const ny = -((clientY - rect.top) / Math.max(rect.height, 1)) * 2 + 1;
     if (render.camera.isOrthographicCamera) {
         _vec.set(nx, ny, 0).unproject(render.camera);
         out.set(_vec.x, _vec.y, 0).applyMatrix4(interaction.invMatrix);
@@ -2700,6 +2660,8 @@ function triggerExplosion(force = false) {
     state.dodgeEmbersFired = false;
     state.afterglowStartTime = null;
     fallbackMaxTravelSq = 0;
+    physics.springsActive = true;
+    physics.settledFrames = 0;
 
     // Procedural randomized Boids murmuration flight plan (style 5):
     // varies lift-off sweep direction, roost swirl orientation, falcon dive
@@ -3099,15 +3061,18 @@ function updateStageLayout() {
 
     // Recompute the frustum from the current camera depth (matches animate(), so
     // the aspect is kept in sync even before the next frame).
-    const halfHeight = render.camera.position.z * Math.tan(CONFIG.cameraAngleDeg * Math.PI / 360);
+    const halfHeight = render.camera.position.z * TAN_HALF_FOV;
     const halfWidth  = halfHeight * render.camera.aspect;
     render.camera.left   = -halfWidth;
     render.camera.right  =  halfWidth;
     render.camera.top    =  halfHeight;
     render.camera.bottom = -halfHeight;
     render.camera.updateProjectionMatrix();
+    render.lastCamZ = render.camera.position.z;
+    render.lastCamAspect = render.camera.aspect;
 
     render.renderer.setSize(w, h, false); // CSS (stage) controls the element size
+    cachedStageRect = render.renderer.domElement.getBoundingClientRect();
     const dpr = Math.min(window.devicePixelRatio, CONFIG.maxPixelRatio);
     render.renderer.setPixelRatio(dpr);
     uniforms.uPixelRatio.value = dpr;
@@ -3178,7 +3143,7 @@ function measureContentBox() {
 // camera distance changes — the raster scale is untouched, so each object's own
 // aspect ratio is preserved exactly.
 function contentAutoZoom(stageW, stageH) {
-    const tanHalf = Math.tan(CONFIG.cameraAngleDeg * Math.PI / 360);
+    const tanHalf = TAN_HALF_FOV;
     const box = contentBox;
     const margin = CONFIG.fitMargin;
     const availW = Math.max(stageW - 2 * margin, 1);
@@ -3858,18 +3823,35 @@ function updateAdaptiveQuality(frameMs) {
     }
 }
 
-function animate() {
-    const frameStart = performance.now();
-    requestAnimationFrame(animate);
+let rafId = null;
+let lastFrameNow = performance.now();
+let smoothFrameMs = 16.67;
 
-    // Rolling FPS status (refreshed twice a second).
+function animate() {
+    if (document.hidden) {
+        rafId = null;
+        return;
+    }
+    const frameStart = performance.now();
+    const frameDeltaMs = frameStart - lastFrameNow;
+    lastFrameNow = frameStart;
+    if (frameDeltaMs > 0 && frameDeltaMs < 250) {
+        smoothFrameMs += (frameDeltaMs - smoothFrameMs) * 0.15;
+    }
+    rafId = requestAnimationFrame(animate);
+
+    // Rolling FPS status (refreshed twice a second; only mutate DOM when text changes).
     fpsFrames++;
-    if (performance.now() - fpsLastUpdate >= 500) {
+    if (frameStart - fpsLastUpdate >= 500) {
         if (statusFpsEl) {
-            statusFpsEl.textContent = `${Math.round(fpsFrames * 1000 / (performance.now() - fpsLastUpdate))} FPS`;
+            const fpsText = `${Math.round(fpsFrames * 1000 / (frameStart - fpsLastUpdate))} FPS`;
+            if (fpsText !== render.lastFpsText) {
+                render.lastFpsText = fpsText;
+                statusFpsEl.textContent = fpsText;
+            }
         }
         fpsFrames = 0;
-        fpsLastUpdate = performance.now();
+        fpsLastUpdate = frameStart;
     }
 
     const time = render.clock.getElapsedTime();
@@ -3924,18 +3906,19 @@ function animate() {
         camera.position.z = render.targetZ;
     }
 
-    // Orthographic framing: keep the exact view scale the perspective camera had by
-    // deriving the frustum height from the camera depth. This eliminates the
-    // perspective keystone shear that used to lean off-center glyphs toward the
-    // screen center, so true z-depth renders without distortion at any zoom.
-    const halfHeight = camera.position.z * Math.tan(CONFIG.cameraAngleDeg * Math.PI / 360);
-    const halfWidth  = halfHeight * camera.aspect;
-    camera.left   = -halfWidth;
-    camera.right  =  halfWidth;
-    camera.top    =  halfHeight;
-    camera.bottom = -halfHeight;
-    camera.updateProjectionMatrix();
-    uniforms.uPointScale.value = CONFIG.pointSizeAttenuationScale / camera.position.z;
+    // Orthographic framing: recompute frustum & projection matrix only when depth or aspect changes.
+    if (Math.abs(camera.position.z - render.lastCamZ) > 1e-6 || Math.abs(camera.aspect - render.lastCamAspect) > 1e-6) {
+        const halfHeight = camera.position.z * TAN_HALF_FOV;
+        const halfWidth  = halfHeight * camera.aspect;
+        camera.left   = -halfWidth;
+        camera.right  =  halfWidth;
+        camera.top    =  halfHeight;
+        camera.bottom = -halfHeight;
+        camera.updateProjectionMatrix();
+        uniforms.uPointScale.value = CONFIG.pointSizeAttenuationScale / camera.position.z;
+        render.lastCamZ = camera.position.z;
+        render.lastCamAspect = camera.aspect;
+    }
 
     if (!particles) {
         render.renderer.render(render.scene, camera);
@@ -3955,7 +3938,7 @@ function animate() {
         // Screen-space pointer speed (u/s) feeds the skipping-stone emitter, so
         // object rotation under a still cursor can never fake a gesture.
         if (rippleCursor.hasPrevClient) {
-            const rect = render.renderer.domElement.getBoundingClientRect();
+            const rect = getStageRect();
             const uPerPx = (camera.right - camera.left) / Math.max(rect.width, 1);
             rippleCursor.speedU = Math.hypot(
                 p.clientX - rippleCursor.prevCX,
@@ -4045,9 +4028,12 @@ function animate() {
     // charge relaxes back to the resting size.
     const charging = interaction.charge.active;
     chargeCursor.visible = charging;
-    if (chargeCursor.el) {
-        chargeCursor.el.classList.toggle('is-visible', charging);
-        if (chargeCursor.stageEl) chargeCursor.stageEl.classList.toggle('is-charging', charging);
+    if (charging !== chargeCursor.prevCharging) {
+        chargeCursor.prevCharging = charging;
+        if (chargeCursor.el) {
+            chargeCursor.el.classList.toggle('is-visible', charging);
+            if (chargeCursor.stageEl) chargeCursor.stageEl.classList.toggle('is-charging', charging);
+        }
     }
     if (chargeCursor.elInner) {
         const targetScale = 1 + interaction.charge.value * CONFIG.cursorChargeScale;
@@ -4057,10 +4043,14 @@ function animate() {
         }
     }
     ageRipples(rippleState, dt);
-    const ripU = uniforms.uRipples.value;
-    for (let r = 0; r < RIPPLE_COUNT; r++) {
-        const o = r * 4;
-        ripU[r].set(rippleState[o], rippleState[o + 1], rippleState[o + 2], rippleState[o + 3]);
+    const hasRipples = hasActiveRipples(rippleState);
+    uniforms.uHasRipples.value = hasRipples ? 1.0 : 0.0;
+    if (hasRipples) {
+        const ripU = uniforms.uRipples.value;
+        for (let r = 0; r < RIPPLE_COUNT; r++) {
+            const o = r * 4;
+            ripU[r].set(rippleState[o], rippleState[o + 1], rippleState[o + 2], rippleState[o + 3]);
+        }
     }
 
     // Tap indicator ping: fresh position per tap (fresh local matrices), quick fade.
@@ -4101,7 +4091,6 @@ function animate() {
         funnelRadialX,
         funnelRadialZ
     } = physics;
-    const hasRipples = hasActiveRipples(rippleState);
 
     // Damp calculations cached unless frame-time delta fluctuates significantly
     let kFrame, dampFrame;
@@ -4132,11 +4121,15 @@ function animate() {
             physics.motionToken++;
             springDisp.fill(0);
             springVel.fill(0);
+            for (const s of physics.slots) s.needsReset = true;
+            physics.springsActive = false;
+            physics.settledFrames = 0;
             state.afterglowStartTime = time;
             elapsed = -1;
             if (pos && posHome) {
                 pos.set(posHome);
                 posAttr.needsUpdate = true;
+                physics.positionsDirty = true;
             }
             if (render.trailPoints && !isMotionReduced) {
                 render.trailPoints.visible = true;
@@ -4242,7 +4235,7 @@ function animate() {
         uniforms.uBreezeBlowDir.value = (activeBreezeConfig && activeBreezeConfig.blowDir) || 1.0;
         uniforms.uBreezeIntensity.value = (activeBreezeConfig && activeBreezeConfig.intensity) || 1.0;
         uniforms.uBreezeSwirl.value = (activeBreezeConfig && activeBreezeConfig.swirl != null) ? activeBreezeConfig.swirl : 0.0;
-    } else {
+    } else if (isExploding || hasRipples || physics.springsActive) {
         uniforms.uGpuPhysics.value = 0.0;
 
         // Offload dense spring calculation loop to Web Worker (with CPU Fallback).
@@ -4299,6 +4292,8 @@ function animate() {
 
             const origin = explosionOrigin || posHome;
             const tDrift = (activeStyle === 0 || activeStyle === 3 || activeStyle === -1) ? 3.0 : 0.0;
+            const packedCount = hasRipples ? packActiveRipples(rippleState, _packedRipples) : 0;
+            let maxSpringSq = 0;
 
             if (elapsed >= 0.0 && activeStyle === 5) {
                 if (cpuFlock.initializedToken !== physics.motionToken || cpuFlock.count !== count) {
@@ -4367,24 +4362,34 @@ function animate() {
                 const cur_x = pos[ix], cur_y = pos[iy], cur_z = pos[iz];
 
                 let tdx = 0, tdy = 0, tdz = 0;
-                if (hasRipples) {
-                    rippleOffset(cur_x, cur_y, cur_z, rippleState, _rippleRes);
+                if (packedCount > 0) {
+                    rippleOffsetPacked(cur_x, cur_y, cur_z, _packedRipples, packedCount, _rippleRes);
                     tdx = _rippleRes.x;
                     tdy = _rippleRes.y;
                     tdz = _rippleRes.z;
                 }
 
-                springVel[ix] = (springVel[ix] + (tdx - springDisp[ix]) * kFrame) * dampFrame;
-                springVel[iy] = (springVel[iy] + (tdy - springDisp[iy]) * kFrame) * dampFrame;
-                springVel[iz] = (springVel[iz] + (tdz - springDisp[iz]) * kFrame) * dampFrame;
+                const sdx = springDisp[ix], sdy = springDisp[iy], sdz = springDisp[iz];
+                const vx = (springVel[ix] + (tdx - sdx) * kFrame) * dampFrame;
+                const vy = (springVel[iy] + (tdy - sdy) * kFrame) * dampFrame;
+                const vz = (springVel[iz] + (tdz - sdz) * kFrame) * dampFrame;
+                springVel[ix] = vx;
+                springVel[iy] = vy;
+                springVel[iz] = vz;
 
-                springDisp[ix] += springVel[ix];
-                springDisp[iy] += springVel[iy];
-                springDisp[iz] += springVel[iz];
+                const nx = sdx + vx;
+                const ny = sdy + vy;
+                const nz = sdz + vz;
+                springDisp[ix] = nx;
+                springDisp[iy] = ny;
+                springDisp[iz] = nz;
 
-                pos[ix] = bx + springDisp[ix];
-                pos[iy] = by + springDisp[iy];
-                pos[iz] = bz + springDisp[iz];
+                const energySq = nx * nx + ny * ny + nz * nz + vx * vx + vy * vy + vz * vz;
+                if (energySq > maxSpringSq) maxSpringSq = energySq;
+
+                pos[ix] = bx + nx;
+                pos[iy] = by + ny;
+                pos[iz] = bz + nz;
 
                 if (elapsed >= 0.0) {
                     const tx = pos[ix] - origin[ix];
@@ -4394,10 +4399,18 @@ function animate() {
                     if (td2 > fallbackMaxTravelSq) fallbackMaxTravelSq = td2;
                 }
             }
+            if (!isExploding && !hasRipples && maxSpringSq < 1e-10) {
+                springDisp.fill(0);
+                springVel.fill(0);
+                pos.set(posHome);
+                physics.springsActive = false;
+            }
             state.actualTravelRadius = Math.sqrt(fallbackMaxTravelSq);
             posAttr.needsUpdate = true;
             physics.positionsDirty = true;
         }
+    } else {
+        uniforms.uGpuPhysics.value = 0.0;
     }
 
     updateTrails();
@@ -4405,9 +4418,8 @@ function animate() {
 
     render.renderer.render(render.scene, camera);
 
-    // Adapt rendering resolution to sustained frame-time pressure (cheap, no particle
-    // rebuild required).
-    updateAdaptiveQuality(performance.now() - frameStart);
+    // Adapt rendering resolution to sustained actual frame cadence (GPU + CPU)
+    updateAdaptiveQuality(smoothFrameMs);
 }
 
 // ---------------------------------------------
@@ -4517,12 +4529,27 @@ async function init() {
                 }
 
                 // The resident geometry buffers are never transferred, so they stay valid
-                // during rendering. Copy the freshly computed slot into them.
+                // during rendering. Copy the freshly computed slot into them unless
+                // both worker slots have already settled at home.
                 const posAttr = render.particles && render.particles.geometry.attributes.position;
                 if (posAttr && posAttr.array.length === posLive.length) {
-                    posAttr.array.set(posLive);
-                    posAttr.needsUpdate = true;
-                    physics.positionsDirty = true;
+                    const atRest = e.data.settled && physics.explosionStartTime < 0 && !hasActiveRipples(rippleState);
+                    if (atRest) {
+                        if (physics.springsActive) {
+                            posAttr.array.set(posLive);
+                            posAttr.needsUpdate = true;
+                            physics.positionsDirty = true;
+                            if (++physics.settledFrames >= 2) {
+                                physics.springsActive = false;
+                            }
+                        }
+                    } else {
+                        physics.settledFrames = 0;
+                        physics.springsActive = true;
+                        posAttr.array.set(posLive);
+                        posAttr.needsUpdate = true;
+                        physics.positionsDirty = true;
+                    }
                 }
             }
         };
@@ -4542,16 +4569,15 @@ async function init() {
     }
     }
 
-    // Wait for font assets before rasterizing text
-    await document.fonts.ready.catch(() => {});
-
-    // Parse URL params for persistent sculpture sharing
+    // Parse URL params early so startup only waits briefly for the initial font
     const searchString = window.location.search || (window.location.hash.includes('?') ? window.location.hash.substring(window.location.hash.indexOf('?')) : '');
     const urlParams = new URLSearchParams(searchString);
     const initialText = urlParams.get('text') || urlParams.get('t') || urlParams.get('emoji') || 'Bring your message!';
     const initialTheme = urlParams.get('theme') || 'ember';
     const initialFont = urlParams.get('font') || 'Outfit';
     const initialPreset = urlParams.get('preset');
+
+    await ensureFontLoaded(initialFont, 250);
     const disableGpu = urlParams.get('gpu') === '0';
     if (disableGpu) {
         state.gpuPhysics = false;
@@ -4703,6 +4729,14 @@ async function init() {
         }
     }
 
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && rafId === null) {
+            render.prevTime = render.clock.getElapsedTime();
+            lastFrameNow = performance.now();
+            animate();
+        }
+    });
+
     animate();
 
     // Interactivity flag: flipped after every event listener is attached, so
@@ -4720,6 +4754,8 @@ window.__artzDebug = {
     get particleCount() { return physics.posLive ? physics.posLive.length / 3 : 0; },
     get usingWorker() { return !!physicsWorker; },
     get usingGpu() { return state.gpuPhysics; },
+    get springsActive() { return physics.springsActive; },
+    get workerDispatches() { return physics.seq; },
     get geometryCount() {
         return render.renderer ? render.renderer.info.memory.geometries : -1;
     },
